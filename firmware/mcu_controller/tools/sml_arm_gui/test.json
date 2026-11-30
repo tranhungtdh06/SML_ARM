@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "repeat": 1,
+  "loop": false,
+  "steps": [
+    {
+      "targets": {"1": 0.0, "2": 0.0},
+      "delay_ms": 1000
+    },
+    {
+      "targets": {"1": 5.0},
+      "delay_ms": 1000
+    },
+    {
+      "targets": {"2": 5.0},
+      "delay_ms": 1000
+    },
+    {
+      "targets": {"1": 10.0, "2": 10.0},
+      "delay_ms": 1500
+    },
+    {
+      "targets": {"1": 5.0, "2": 10.0},
+      "delay_ms": 1000
+    },
+    {
+      "targets": {"1": 10.0, "2": 5.0},
+      "delay_ms": 1000
+    },
+    {
+      "targets": {"1": 0.0},
+      "delay_ms": 500
+    },
+    {
+      "targets": {"2": 0.0},
+      "delay_ms": 500
+    },
+    {
+      "targets": {"1": 5.0, "2": 5.0},
+      "delay_ms": 2000
+    },
+    {
+      "targets": {"1": 0.0, "2": 0.0},
+      "delay_ms": 1000
+    }
+  ]
+}
