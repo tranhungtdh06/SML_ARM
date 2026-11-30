@@ -434,6 +434,40 @@ void Tool_Init(uint32_t baudRate)
     s_initialized = true;
 }
 
+void Tool_FeedChar(char c)
+{
+    if (!s_initialized)
+        return;
+
+    if (c == '\r')
+        return;
+
+    if (c == '\n')
+    {
+        if (!s_discardLine && s_index > 0U)
+        {
+            s_buffer[s_index] = '\0';
+            Tool_ProcessCommand(s_buffer);
+        }
+        s_index = 0U;
+        s_discardLine = false;
+    }
+    else if (s_discardLine)
+    {
+        return;
+    }
+    else if (s_index < TOOL_BUFFER_SIZE - 1U)
+    {
+        s_buffer[s_index++] = c;
+    }
+    else
+    {
+        s_index = 0U;
+        s_discardLine = true;
+        Serial.println("[ERROR] COMMAND_TOO_LONG");
+    }
+}
+
 void Tool_Update(void)
 {
     if (!s_initialized)
@@ -441,34 +475,7 @@ void Tool_Update(void)
 
     while (Serial.available() > 0)
     {
-        char c = (char)Serial.read();
-        if (c == '\r')
-            continue;
-
-        if (c == '\n')
-        {
-            if (!s_discardLine && s_index > 0U)
-            {
-                s_buffer[s_index] = '\0';
-                Tool_ProcessCommand(s_buffer);
-            }
-            s_index = 0U;
-            s_discardLine = false;
-        }
-        else if (s_discardLine)
-        {
-            continue;
-        }
-        else if (s_index < TOOL_BUFFER_SIZE - 1U)
-        {
-            s_buffer[s_index++] = c;
-        }
-        else
-        {
-            s_index = 0U;
-            s_discardLine = true;
-            Serial.println("[ERROR] COMMAND_TOO_LONG");
-        }
+        Tool_FeedChar((char)Serial.read());
     }
 }
 

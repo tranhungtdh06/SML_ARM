@@ -43,7 +43,20 @@ The MCU sits immediately below the ROS 2 `ros2_control` hardware interface (`upd
 - **Supported Message IDs**:
   - `SML_MSG_CMD_JOINTS` (`0x01`): Target positions (`float[6]`, rad), velocities (`float[6]`, rad/s), and left/right gripper openings (`float[2]`, m).
   - `SML_MSG_STATE_JOINTS` (`0x02`): Measured joint positions/velocities, gripper openings, and axis status bitmask.
-  - `SML_MSG_HOME` (`0x03`): Request axis homing bitmask (`bit 0..5` arm axes, `bit 6` gripper).
+  - `SML_MSG_HOME` (`0x03`): Request zero/homing bitmask (`bit 0..5` arm axes, `bit 6` gripper).
   - `SML_MSG_ESTOP` (`0x04`): Software emergency halt / clear-fault request.
+  - `SML_MSG_CONFIG_JOINTS` (`0x05`): Push per-joint `steps_per_rev`, `gear_ratio`, soft limits, velocity, and acceleration caps from `ros2_control` (preserves homed coordinates when `PPR`/`gear`/`invert` match).
+  - `SML_MSG_ACK` (`0x06`): Command/config acknowledgment frame returned by ESP32-S3.
 
-Compile/include `firmware/protocol/sml_arm_protocol.h` on both the MCU firmware target and a future C++ `ros2_control` `hardware_interface::SystemInterface` plugin to guarantee binary layout compatibility.
+---
+
+## ESP32-S3 Firmware Build & Real-Time ROS 2 Mode (`mcu_controller/`)
+
+`mcu_controller` runs a **dual-mode `921600` baud UART0 interface**:
+- **Binary ROS 2 RT Stream (`100 Hz`)**: `RosBridge_PollSerial()` parses `SM` binary frames in `loop()`, while a deterministic **`100 Hz` (`10 ms`) FreeRTOS task pinned to Core 1** (`RosBridge_MotionTick`) runs smooth velocity-tracking + position settling via `FastAccelStepper` (`Stepper_StreamTrack`) with a **`250 ms` watchdog**.
+- **ASCII CLI Fallback**: Non-binary ASCII commands (`PING`, `ZERO 1`, `STATUS 1`, `GOTO`, etc.) route seamlessly to `Tool_FeedChar()` so `tools/sml_arm_gui` remains compatible on the same USB cable at `921600` baud.
+
+```bash
+cd firmware/mcu_controller
+pio run -t upload
+```

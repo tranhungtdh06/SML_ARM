@@ -16,6 +16,7 @@
   <exec_depend>sml_arm_control</exec_depend>
   <exec_depend>sml_arm_description</exec_depend>
   <exec_depend>sml_arm_gazebo</exec_depend>
+  <exec_depend>sml_arm_hardware</exec_depend>
   <exec_depend>sml_arm_moveit_config</exec_depend>
   <exec_depend>xacro</exec_depend>
 

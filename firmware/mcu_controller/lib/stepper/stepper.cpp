@@ -9,6 +9,8 @@
 #include "stepper.h"
 #include <FastAccelStepper.h>
 #include <limits.h>
+#include <math.h>
+#include <stdlib.h>
 
 // Internal motor state.
 static FastAccelStepperEngine s_engine;
@@ -16,6 +18,8 @@ static FastAccelStepper *s_motors[STEPPER_MAX_MOTORS] = {nullptr};
 static StepperMotionConfig s_motion[STEPPER_MAX_MOTORS] = {};
 static bool s_motionValid[STEPPER_MAX_MOTORS] = {};
 static bool s_positionValid[STEPPER_MAX_MOTORS] = {};
+static bool s_streamMode[STEPPER_MAX_MOTORS] = {};
+static uint32_t s_streamAccel[STEPPER_MAX_MOTORS] = {};
 static uint8_t s_stepPins[STEPPER_MAX_MOTORS] = {};
 static uint8_t s_dirPins[STEPPER_MAX_MOTORS] = {};
 static bool s_initialized = false;
@@ -302,4 +306,152 @@ bool Stepper_IsRunning(uint8_t jointId)
 bool Stepper_IsPositionValid(uint8_t jointId)
 {
     return Stepper_IsAttached(jointId) && s_positionValid[jointId - 1U];
+}
+
+StepperResult Stepper_GetVelocityStepsPerSec(uint8_t jointId, float *velStepsPerSec)
+{
+    StepperResult result = Stepper_CheckMotor(jointId);
+    if (result != STEPPER_OK)
+        return result;
+    if (velStepsPerSec == nullptr)
+        return STEPPER_ERR_INVALID_PARAM;
+
+    *velStepsPerSec = (float)s_motors[jointId - 1U]->getCurrentSpeedInMilliHz(true) / 1000.0f;
+    return STEPPER_OK;
+}
+
+StepperResult Stepper_ConfigureStreaming(uint8_t jointId, bool enable, float accelMultiplier)
+{
+    StepperResult result = Stepper_CheckMotor(jointId);
+    if (result != STEPPER_OK)
+        return result;
+
+    uint8_t index = jointId - 1U;
+    if (!s_motionValid[index])
+        return STEPPER_ERR_NOT_CONFIGURED;
+
+    FastAccelStepper *motor = s_motors[index];
+    const StepperMotionConfig *cfg = &s_motion[index];
+
+    if (enable)
+    {
+        float mult = (accelMultiplier >= 1.0f && isfinite(accelMultiplier)) ? accelMultiplier : 1.0f;
+        double scaledAccel = (double)cfg->accelerationSteps * (double)mult;
+        if (scaledAccel > (double)INT32_MAX)
+            scaledAccel = (double)INT32_MAX;
+        uint32_t accelSteps = (uint32_t)llround(scaledAccel);
+        if (accelSteps < 1U)
+            accelSteps = 1U;
+
+        motor->setLinearAcceleration(0U);
+        if (motor->setAcceleration((int32_t)accelSteps) != 0)
+            return STEPPER_ERR_DRIVER;
+        motor->applySpeedAcceleration();
+        s_streamAccel[index] = accelSteps;
+        s_streamMode[index] = true;
+    }
+    else
+    {
+        motor->setLinearAcceleration(cfg->linearAccelerationSteps);
+        if (motor->setAcceleration((int32_t)cfg->accelerationSteps) != 0)
+            return STEPPER_ERR_DRIVER;
+        if (motor->setSpeedInHz(cfg->speedHz) != 0)
+            return STEPPER_ERR_OUT_OF_RANGE;
+        motor->applySpeedAcceleration();
+        s_streamAccel[index] = 0U;
+        s_streamMode[index] = false;
+    }
+    return STEPPER_OK;
+}
+
+StepperResult Stepper_StreamTrack(uint8_t jointId, int32_t targetSteps, float ffVelStepsPerSec,
+                                  int32_t minSteps, int32_t maxSteps, uint32_t maxSpeedHz,
+                                  float kp, bool *limitHit)
+{
+    if (limitHit != nullptr)
+        *limitHit = false;
+
+    StepperResult result = Stepper_CheckMotor(jointId);
+    if (result != STEPPER_OK)
+        return result;
+
+    uint8_t index = jointId - 1U;
+    if (!s_positionValid[index])
+        return STEPPER_ERR_POSITION_UNKNOWN;
+    if (!s_motionValid[index])
+        return STEPPER_ERR_NOT_CONFIGURED;
+    if (minSteps > maxSteps || maxSpeedHz == 0U || !isfinite(ffVelStepsPerSec) || !isfinite(kp))
+        return STEPPER_ERR_INVALID_PARAM;
+
+    if (!s_streamMode[index])
+    {
+        result = Stepper_ConfigureStreaming(jointId, true, 1.0f);
+        if (result != STEPPER_OK)
+            return result;
+    }
+
+    int32_t clampedTarget = targetSteps;
+    if (clampedTarget < minSteps)
+    {
+        clampedTarget = minSteps;
+        if (limitHit != nullptr)
+            *limitHit = true;
+    }
+    else if (clampedTarget > maxSteps)
+    {
+        clampedTarget = maxSteps;
+        if (limitHit != nullptr)
+            *limitHit = true;
+    }
+
+    FastAccelStepper *motor = s_motors[index];
+    const int32_t curSteps = motor->getCurrentPosition();
+    const int32_t err = clampedTarget - curSteps;
+    const float curVel = (float)motor->getCurrentSpeedInMilliHz(true) / 1000.0f;
+    const uint32_t accelEff = (s_streamAccel[index] > 0U) ? s_streamAccel[index] : s_motion[index].accelerationSteps;
+    const float stopDist = (curVel * curVel) / (2.0f * (float)(accelEff > 0U ? accelEff : 1U));
+
+    float vDes = ffVelStepsPerSec + kp * (float)err;
+    if (vDes > (float)maxSpeedHz)
+        vDes = (float)maxSpeedHz;
+    else if (vDes < -(float)maxSpeedHz)
+        vDes = -(float)maxSpeedHz;
+
+    const float minTrackHz = 15.0f;
+    const bool nearStop = (fabsf(ffVelStepsPerSec) < minTrackHz) && (abs(err) <= (int32_t)stopDist + 24);
+    const bool nearUpperBound = (vDes > 0.0f) && ((int64_t)curSteps + (int64_t)stopDist + 8 >= (int64_t)maxSteps);
+    const bool nearLowerBound = (vDes < 0.0f) && ((int64_t)curSteps - (int64_t)stopDist - 8 <= (int64_t)minSteps);
+
+    if (nearStop || nearUpperBound || nearLowerBound)
+    {
+        if (err == 0 && !motor->isRunning())
+            return STEPPER_OK;
+
+        float settleF = fmaxf(minTrackHz, fminf((float)maxSpeedHz, fabsf(vDes) + 20.0f));
+        uint32_t settleHz = (uint32_t)lroundf(settleF);
+        if (settleHz < 1U)
+            settleHz = 1U;
+        if (motor->setSpeedInHz(settleHz) != 0)
+            return STEPPER_ERR_OUT_OF_RANGE;
+        return (motor->moveTo(clampedTarget) == MOVE_OK) ? STEPPER_OK : STEPPER_ERR_DRIVER;
+    }
+
+    if (fabsf(vDes) < minTrackHz)
+    {
+        if (abs(err) <= 1 && !motor->isRunning())
+            return STEPPER_OK;
+        vDes = (err >= 0) ? minTrackHz : -minTrackHz;
+    }
+
+    uint32_t cmdHz = (uint32_t)lroundf(fabsf(vDes));
+    if (cmdHz < 1U)
+        cmdHz = 1U;
+    if (cmdHz > maxSpeedHz)
+        cmdHz = maxSpeedHz;
+
+    if (motor->setSpeedInHz(cmdHz) != 0)
+        return STEPPER_ERR_OUT_OF_RANGE;
+
+    const int rc = (vDes >= 0.0f) ? motor->runForward() : motor->runBackward();
+    return (rc == MOVE_OK) ? STEPPER_OK : STEPPER_ERR_DRIVER;
 }

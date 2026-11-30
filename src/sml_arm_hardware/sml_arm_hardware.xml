@@ -1,0 +1,9 @@
+<library path="sml_arm_hardware">
+  <class name="sml_arm_hardware/SmlArmHardware"
+         type="sml_arm_hardware::SmlArmHardware"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>
+      Real-time ros2_control SystemInterface communicating with the SML-Arm ESP32-S3 controller over 921600 baud binary USB-UART.
+    </description>
+  </class>
+</library>

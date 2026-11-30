@@ -15,14 +15,14 @@ class SerialManager(QThread):
         import queue
         self._queue = queue.Queue()
         self._port = None
-        self._baud = 115200
+        self._baud = 921600
         self._running = False
 
     @staticmethod
     def ports():
         return [(p.device, p.description) for p in list_ports.comports()]
 
-    def connect_port(self, port, baud=115200):
+    def connect_port(self, port, baud=921600):
         if self.isRunning():
             return False
         self._port = port

@@ -66,4 +66,16 @@ RobotResult Robot_GetAngle(uint8_t jointId, float *angleDeg);
 RobotResult Robot_Stop(uint8_t jointId, bool hardStop);
 RobotResult Robot_StopAll(bool hardStop);
 
+// Real-time ROS 2 streaming helpers.
+RobotResult Robot_SetStreamMode(bool enable);
+RobotResult Robot_StreamTargetsRad(const float posRad[ROBOT_MAX_JOINTS],
+                                   const float velRadS[ROBOT_MAX_JOINTS],
+                                   uint8_t enableMask,
+                                   bool *anyLimitHit);
+RobotResult Robot_GetAllStateRad(float posRad[ROBOT_MAX_JOINTS],
+                                 float velRadS[ROBOT_MAX_JOINTS],
+                                 bool *allHomed,
+                                 bool *anyRunning);
+RobotResult Robot_SetZeroMask(uint8_t axisMask);
+
 #endif

@@ -16,10 +16,11 @@ sml_arm/
 ├── firmware/                 # MCU firmware structure & shared binary protocol (sml_arm_protocol.h)
 ├── hardware/                 # STEP/STL CAD folders, 2D drawings & mechanical BOM template
 └── src/                      # Colcon-ready ROS 2 Jazzy packages
-    ├── sml_arm_bringup/      # Unified launch files (Gazebo sim, mock hardware, MoveIt 2 + GUI)
+    ├── sml_arm_bringup/      # Unified launch files (Gazebo sim, real ESP32 hardware, mock hardware, MoveIt 2 + GUI)
     ├── sml_arm_control/      # ros2_control config, FK/IK solver, Pick-and-Place demo & Control Studio GUI
     ├── sml_arm_description/  # URDF/Xacro model, parallel gripper, visual (~17 MB) & collision (~120 KB) STLs
     ├── sml_arm_gazebo/       # Gazebo Harmonic SDF world (pick/place workcell) & ros_gz_bridge config
+    ├── sml_arm_hardware/     # Real-time ros2_control SystemInterface C++ plugin for ESP32-S3 (921600 baud)
     └── sml_arm_moveit_config/# MoveIt 2 SRDF, KDL/TRAC-IK kinematics, OMPL & Pilz PTP planners
 ```
 
@@ -92,7 +93,24 @@ ros2 launch sml_arm_bringup sml_arm_sim.launch.py fast_visual:=true use_rviz:=fa
 ros2 run sml_arm_control arm_control_gui.py
 ```
 
-### 4. URDF Inspection Only
+### 4. Real Hardware (ESP32-S3 @ 921600 baud + MoveIt 2 + Control Studio GUI)
+
+1. Flash `firmware/mcu_controller` to the ESP32-S3 (`pio run -t upload`), then home/zero the arm manually (e.g. via `firmware/mcu_controller/tools/sml_arm_gui` or serial `ZERO 1..6` at `921600` baud).
+2. Launch ROS 2 connected to the real arm:
+   ```bash
+   ros2 launch sml_arm_bringup sml_arm_real.launch.py serial_port:=/dev/ttyUSB0
+   # If the arm is already parked at home [0,0,0,0,0,0] and unhomed:
+   # ros2 launch sml_arm_bringup sml_arm_real.launch.py serial_port:=/dev/ttyUSB0 auto_zero:=true
+   ```
+3. Safety & zeroing services exposed while running:
+   ```bash
+   ros2 service call /sml_arm_hardware/set_zero std_srvs/srv/Trigger {}
+   ros2 service call /sml_arm_hardware/estop std_srvs/srv/Trigger {}
+   ros2 service call /sml_arm_hardware/clear_estop std_srvs/srv/Trigger {}
+   ros2 topic echo /sml_arm_hardware/status
+   ```
+
+### 5. URDF Inspection Only
 
 ```bash
 ros2 launch sml_arm_description display.launch.py

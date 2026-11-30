@@ -58,9 +58,13 @@ JointResult Joint_MoveRelativeAngle(uint8_t jointId, float deltaDeg);
 JointResult Joint_GetAngle(uint8_t jointId, float *angleDeg);
 JointResult Joint_Stop(uint8_t jointId, bool hardStop);
 
-// Joint status.
+// Joint status and real-time ROS 2 streaming helpers.
 bool Joint_IsConfigured(uint8_t jointId);
 bool Joint_IsRunning(uint8_t jointId);
 bool Joint_IsPositionValid(uint8_t jointId);
+JointResult Joint_GetStateRad(uint8_t jointId, float *posRad, float *velRadS);
+JointResult Joint_SetStreamMode(uint8_t jointId, bool enable, float accelMultiplier);
+JointResult Joint_StreamTargetRad(uint8_t jointId, float targetRad, float ffVelRadS,
+                                  float kp, bool *limitHit);
 
 #endif
