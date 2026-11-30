@@ -69,8 +69,15 @@ StepperResult Stepper_Stop(uint8_t jointId, bool hardStop);
 
 // Motor status.
 StepperResult Stepper_GetPositionSteps(uint8_t jointId, int32_t *position);
+StepperResult Stepper_GetVelocityStepsPerSec(uint8_t jointId, float *velStepsPerSec);
 bool Stepper_IsAttached(uint8_t jointId);
 bool Stepper_IsRunning(uint8_t jointId);
 bool Stepper_IsPositionValid(uint8_t jointId);
+
+// Real-time continuous trajectory tracking (100 Hz streaming mode).
+StepperResult Stepper_ConfigureStreaming(uint8_t jointId, bool enable, float accelMultiplier);
+StepperResult Stepper_StreamTrack(uint8_t jointId, int32_t targetSteps, float ffVelStepsPerSec,
+                                  int32_t minSteps, int32_t maxSteps, uint32_t maxSpeedHz,
+                                  float kp, bool *limitHit);
 
 #endif

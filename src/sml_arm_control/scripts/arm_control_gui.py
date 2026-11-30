@@ -35,6 +35,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import Float64MultiArray
+from std_srvs.srv import Trigger
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 # Allow importing sibling arm_kinematics.py regardless of working directory
@@ -497,6 +498,7 @@ class RosBridgeWorker(QtCore.QObject):
         self._moveit_client: Optional[ActionClient] = None
         self._fk_client = None
         self._ik_client = None
+        self._hw_estop_client = None
 
         self._active_traj_handle = None
         self._active_moveit_handle = None
@@ -521,6 +523,7 @@ class RosBridgeWorker(QtCore.QObject):
         self._moveit_client = ActionClient(self._node, MoveGroup, '/move_action')
         self._fk_client = self._node.create_client(GetPositionFK, '/compute_fk')
         self._ik_client = self._node.create_client(GetPositionIK, '/compute_ik')
+        self._hw_estop_client = self._node.create_client(Trigger, '/sml_arm_hardware/estop')
 
         self._running = True
         self._thread = threading.Thread(target=self._spin_loop, daemon=True)
@@ -867,6 +870,8 @@ class RosBridgeWorker(QtCore.QObject):
         self.motion_finished.emit(ok, msg)
 
     def emergency_stop(self) -> None:
+        if self._hw_estop_client is not None and self._hw_estop_client.service_is_ready():
+            self._hw_estop_client.call_async(Trigger.Request())
         if self._active_traj_handle is not None:
             self._active_traj_handle.cancel_goal_async()
         if self._active_moveit_handle is not None:

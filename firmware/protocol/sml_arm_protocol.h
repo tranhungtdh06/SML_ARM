@@ -5,8 +5,8 @@
  * @file sml_arm_protocol.h
  * @brief Shared host-to-MCU binary communication protocol for SML-Arm.
  *
- * Designed for deterministic serial (USB-CDC / RS-485) or framed transport
- * between a ROS 2 ros2_control SystemInterface and the embedded MCU controller.
+ * Designed for deterministic serial (USB-UART @ 921600 baud / RS-485) transport
+ * between the ROS 2 ros2_control SystemInterface and the ESP32-S3 MCU controller.
  * All multi-byte fields use little-endian byte ordering.
  */
 
@@ -28,7 +28,9 @@ typedef enum {
   SML_MSG_CMD_JOINTS = 0x01U,
   SML_MSG_STATE_JOINTS = 0x02U,
   SML_MSG_HOME = 0x03U,
-  SML_MSG_ESTOP = 0x04U
+  SML_MSG_ESTOP = 0x04U,
+  SML_MSG_CONFIG_JOINTS = 0x05U,
+  SML_MSG_ACK = 0x06U
 } SmlMsgType;
 
 typedef enum {
@@ -38,7 +40,8 @@ typedef enum {
   SML_STATUS_ESTOP = (1U << 2),
   SML_STATUS_DRIVER_FAULT = (1U << 3),
   SML_STATUS_LIMIT_HIT = (1U << 4),
-  SML_STATUS_WATCHDOG_TRIPPED = (1U << 5)
+  SML_STATUS_WATCHDOG_TRIPPED = (1U << 5),
+  SML_STATUS_STREAMING = (1U << 6)
 } SmlStatusFlags;
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -84,9 +87,56 @@ typedef struct SML_PACKED {
   uint16_t crc16;
 } SmlArmControlReqFrame;
 
+typedef struct SML_PACKED {
+  uint8_t magic[2];
+  uint8_t version;
+  uint8_t msg_type;
+  uint16_t seq;
+  uint8_t invert_mask; /**< Bits 0..5: direction inversion for dof_joint1..6 */
+  uint8_t reserved;
+  uint32_t steps_per_rev[SML_ARM_DOF];
+  float gear_ratio[SML_ARM_DOF];
+  float min_angle_rad[SML_ARM_DOF];
+  float max_angle_rad[SML_ARM_DOF];
+  float max_vel_rad_s[SML_ARM_DOF];
+  float max_accel_rad_s2[SML_ARM_DOF];
+  uint16_t crc16;
+} SmlArmConfigFrame;
+
+typedef struct SML_PACKED {
+  uint8_t magic[2];
+  uint8_t version;
+  uint8_t msg_type;
+  uint16_t seq;
+  uint8_t acked_msg_type;
+  uint8_t error_code; /**< 0: OK, non-zero: firmware error code */
+  uint16_t crc16;
+} SmlArmAckFrame;
+
 #if !defined(__GNUC__) && !defined(__clang__)
 #pragma pack(pop)
 #endif
+
+/**
+ * @brief Return expected serialized byte length for msg_type, or 0 if unknown.
+ */
+static inline size_t sml_protocol_frame_size(uint8_t msg_type) {
+  switch (msg_type) {
+    case SML_MSG_CMD_JOINTS:
+      return sizeof(SmlArmCommandFrame);
+    case SML_MSG_STATE_JOINTS:
+      return sizeof(SmlArmStateFrame);
+    case SML_MSG_HOME:
+    case SML_MSG_ESTOP:
+      return sizeof(SmlArmControlReqFrame);
+    case SML_MSG_CONFIG_JOINTS:
+      return sizeof(SmlArmConfigFrame);
+    case SML_MSG_ACK:
+      return sizeof(SmlArmAckFrame);
+    default:
+      return 0U;
+  }
+}
 
 /**
  * @brief Compute CRC-16-CCITT (poly 0x1021, init 0xFFFF) over a byte buffer.
@@ -104,6 +154,19 @@ static inline uint16_t sml_crc16_ccitt(const uint8_t *data, size_t len) {
     }
   }
   return crc;
+}
+
+/**
+ * @brief Validate CRC-16-CCITT stored in the final 2 little-endian bytes of frame.
+ */
+static inline int sml_protocol_verify_crc(const uint8_t *buf, size_t frame_len) {
+  if (buf == NULL || frame_len < 4U) {
+    return 0;
+  }
+  const uint16_t expected = sml_crc16_ccitt(buf, frame_len - 2U);
+  const uint16_t received =
+      (uint16_t)buf[frame_len - 2U] | ((uint16_t)buf[frame_len - 1U] << 8);
+  return (expected == received) ? 1 : 0;
 }
 
 #ifdef __cplusplus

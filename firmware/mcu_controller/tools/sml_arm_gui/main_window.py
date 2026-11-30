@@ -1009,7 +1009,7 @@ class MainWindow(QMainWindow):
         header.addWidget(self.ports_btn)
 
         header.addWidget(
-            QLabel('115200 baud')
+            QLabel('921600 baud')
         )
 
         self.connect_btn = self._button(
@@ -2242,7 +2242,7 @@ class MainWindow(QMainWindow):
 
         if self.serial.connect_port(
             port,
-            115200,
+            921600,
         ):
 
             self.connect_btn.setEnabled(False)

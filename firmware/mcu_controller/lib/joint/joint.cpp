@@ -405,7 +405,119 @@ bool Joint_IsRunning(uint8_t id)
     return Joint_IsConfigured(id) && Stepper_IsRunning(id);
 }
 
+#define DEG_TO_RAD_F 0.017453292519943295769f
+#define RAD_TO_DEG_F 57.2957795130823208768f
+
 bool Joint_IsPositionValid(uint8_t id)
 {
     return Joint_IsConfigured(id) && Stepper_IsPositionValid(id);
+}
+
+JointResult Joint_GetStateRad(uint8_t id, float *posRad, float *velRadS)
+{
+    JointResult result = checkJoint(id);
+    if (result != JOINT_OK)
+        return result;
+    if (posRad == nullptr || velRadS == nullptr)
+        return JOINT_ERR_INVALID_PARAM;
+
+    const double spRad = stepsPerDegree(id) * (double)RAD_TO_DEG_F;
+    const float sign = jointConfigs[id - 1U].inverted ? -1.0f : 1.0f;
+
+    float velSteps = 0.0f;
+    if (Stepper_GetVelocityStepsPerSec(id, &velSteps) == STEPPER_OK && spRad > 0.0)
+        *velRadS = sign * (float)((double)velSteps / spRad);
+    else
+        *velRadS = 0.0f;
+
+    if (!Stepper_IsPositionValid(id))
+    {
+        *posRad = 0.0f;
+        return JOINT_ERR_POSITION_UNKNOWN;
+    }
+
+    int32_t steps = 0;
+    if (Stepper_GetPositionSteps(id, &steps) != STEPPER_OK)
+        return JOINT_ERR_STEPPER;
+
+    *posRad = sign * (float)((double)steps / spRad);
+    return JOINT_OK;
+}
+
+JointResult Joint_SetStreamMode(uint8_t id, bool enable, float accelMultiplier)
+{
+    JointResult result = checkJoint(id);
+    if (result != JOINT_OK)
+        return result;
+
+    return (Stepper_ConfigureStreaming(id, enable, accelMultiplier) == STEPPER_OK)
+               ? JOINT_OK
+               : JOINT_ERR_STEPPER;
+}
+
+JointResult Joint_StreamTargetRad(uint8_t id, float targetRad, float ffVelRadS,
+                                  float kp, bool *limitHit)
+{
+    if (limitHit != nullptr)
+        *limitHit = false;
+
+    JointResult result = checkJoint(id);
+    if (result != JOINT_OK)
+        return result;
+    if (!Stepper_IsPositionValid(id))
+        return JOINT_ERR_POSITION_UNKNOWN;
+    if (!finiteValue(targetRad) || !finiteValue(ffVelRadS) || !finiteValue(kp))
+        return JOINT_ERR_INVALID_PARAM;
+
+    const JointConfig *cfg = &jointConfigs[id - 1U];
+    const JointMotionConfig *mot = &motionConfigs[id - 1U];
+    if (mot->speedDegS <= 0.0f)
+        return JOINT_ERR_NOT_CONFIGURED;
+
+    float targetDeg = targetRad * RAD_TO_DEG_F;
+    if (targetDeg < cfg->minAngleDeg)
+    {
+        targetDeg = cfg->minAngleDeg;
+        if (limitHit != nullptr)
+            *limitHit = true;
+    }
+    else if (targetDeg > cfg->maxAngleDeg)
+    {
+        targetDeg = cfg->maxAngleDeg;
+        if (limitHit != nullptr)
+            *limitHit = true;
+    }
+
+    int32_t targetSteps = 0;
+    int32_t limASteps = 0;
+    int32_t limBSteps = 0;
+    if (angleToSteps(id, targetDeg, &targetSteps) != JOINT_OK ||
+        angleToSteps(id, cfg->minAngleDeg, &limASteps) != JOINT_OK ||
+        angleToSteps(id, cfg->maxAngleDeg, &limBSteps) != JOINT_OK)
+        return JOINT_ERR_OUT_OF_RANGE;
+
+    const int32_t minSteps = (limASteps < limBSteps) ? limASteps : limBSteps;
+    const int32_t maxSteps = (limASteps > limBSteps) ? limASteps : limBSteps;
+    const double spDeg = stepsPerDegree(id);
+    const double spRad = spDeg * (double)RAD_TO_DEG_F;
+    const float sign = cfg->inverted ? -1.0f : 1.0f;
+
+    const float ffVelSteps = sign * (float)((double)ffVelRadS * spRad);
+    double maxHzD = (double)mot->speedDegS * spDeg;
+    if (maxHzD < 1.0)
+        maxHzD = 1.0;
+    else if (maxHzD > (double)INT32_MAX)
+        maxHzD = (double)INT32_MAX;
+
+    StepperResult sr = Stepper_StreamTrack(
+        id, targetSteps, ffVelSteps, minSteps, maxSteps,
+        (uint32_t)llround(maxHzD), kp, limitHit);
+
+    if (sr == STEPPER_OK)
+        return JOINT_OK;
+    if (sr == STEPPER_ERR_POSITION_UNKNOWN)
+        return JOINT_ERR_POSITION_UNKNOWN;
+    if (sr == STEPPER_ERR_OUT_OF_RANGE)
+        return JOINT_ERR_OUT_OF_RANGE;
+    return JOINT_ERR_STEPPER;
 }

@@ -7,6 +7,11 @@
   <xacro:arg name="use_fake_hardware" default="false"/>
   <xacro:arg name="fast_visual" default="false"/>
   <xacro:arg name="sim_controllers_yaml" default=""/>
+  <xacro:arg name="serial_port" default="/dev/ttyUSB0"/>
+  <xacro:arg name="baud_rate" default="921600"/>
+  <xacro:arg name="auto_zero" default="false"/>
+  <xacro:arg name="comm_timeout_ms" default="250"/>
+  <xacro:arg name="push_calibration" default="true"/>
 
   <!-- World reference link -->
   <link name="world"/>
@@ -27,7 +32,12 @@
     name="sml_arm_system"
     prefix="$(arg prefix)"
     use_sim="$(arg use_sim)"
-    use_fake_hardware="$(arg use_fake_hardware)"/>
+    use_fake_hardware="$(arg use_fake_hardware)"
+    serial_port="$(arg serial_port)"
+    baud_rate="$(arg baud_rate)"
+    auto_zero="$(arg auto_zero)"
+    comm_timeout_ms="$(arg comm_timeout_ms)"
+    push_calibration="$(arg push_calibration)"/>
 
   <!-- Instantiate Gazebo Harmonic gz_ros2_control system plugin -->
   <xacro:if value="$(arg use_sim)">

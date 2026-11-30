@@ -103,11 +103,14 @@ RobotResult Robot_Init(void)
         {J4_STEP_PIN, J4_DIR_PIN, STEPPER_DIR_HIGH_COUNTS_UP, STEPPER_DIR_DELAY_US},
         {J5_STEP_PIN, J5_DIR_PIN, STEPPER_DIR_HIGH_COUNTS_UP, STEPPER_DIR_DELAY_US},
         {J6_STEP_PIN, J6_DIR_PIN, STEPPER_DIR_HIGH_COUNTS_UP, STEPPER_DIR_DELAY_US}};
-    const JointConfig defaults = {
-        DEFAULT_STEPS_PER_REV, DEFAULT_GEAR_RATIO,
-        DEFAULT_MIN_ANGLE_DEG, DEFAULT_MAX_ANGLE_DEG, DEFAULT_INVERTED};
-    const JointMotionConfig motion = {
-        DEFAULT_SPEED_DEG_S, DEFAULT_ACCEL_DEG_S2, DEFAULT_LINEAR_ACCEL_DEG};
+    const uint32_t pprList[ROBOT_MAX_JOINTS] = JOINT_DEFAULT_PPR;
+    const float gearList[ROBOT_MAX_JOINTS] = JOINT_DEFAULT_GEAR;
+    const float minDegList[ROBOT_MAX_JOINTS] = JOINT_DEFAULT_MIN_DEG;
+    const float maxDegList[ROBOT_MAX_JOINTS] = JOINT_DEFAULT_MAX_DEG;
+    const bool invertList[ROBOT_MAX_JOINTS] = JOINT_DEFAULT_INVERT;
+    const float speedList[ROBOT_MAX_JOINTS] = JOINT_DEFAULT_SPEED_DPS;
+    const float accelList[ROBOT_MAX_JOINTS] = JOINT_DEFAULT_ACCEL_DPS2;
+    const float linearList[ROBOT_MAX_JOINTS] = JOINT_DEFAULT_LINEAR_DEG;
 
     bool anyEnabled = false;
     for (uint8_t i = 0U; i < ROBOT_MAX_JOINTS; ++i)
@@ -116,7 +119,11 @@ RobotResult Robot_Init(void)
             continue;
         anyEnabled = true;
         const uint8_t id = i + 1U;
-        RobotResult result = Robot_AttachJoint(id, &pins[i], &defaults, &motion);
+        const JointConfig cfg = {
+            pprList[i], gearList[i], minDegList[i], maxDegList[i], invertList[i]};
+        const JointMotionConfig mot = {
+            speedList[i], accelList[i], linearList[i]};
+        RobotResult result = Robot_AttachJoint(id, &pins[i], &cfg, &mot);
         if (result != ROBOT_OK)
         {
             // No motion is allowed on a partially initialized robot.
@@ -307,6 +314,116 @@ RobotResult Robot_StopAll(bool hardStop)
         RobotResult result = Robot_Stop(id, hardStop);
         if (result != ROBOT_OK && firstError == ROBOT_OK)
             firstError = result;
+    }
+    return firstError;
+}
+
+RobotResult Robot_SetStreamMode(bool enable)
+{
+    if (!s_initialized)
+        return ROBOT_ERR_NOT_INITIALIZED;
+
+    RobotResult firstError = ROBOT_OK;
+    for (uint8_t id = 1U; id <= ROBOT_MAX_JOINTS; ++id)
+    {
+        if (!s_available[id - 1U])
+            continue;
+        RobotResult res = Robot_FromJointResult(
+            Joint_SetStreamMode(id, enable, ROS_STREAM_ACCEL_MULT));
+        if (res != ROBOT_OK && firstError == ROBOT_OK)
+            firstError = res;
+    }
+    return firstError;
+}
+
+RobotResult Robot_StreamTargetsRad(const float posRad[ROBOT_MAX_JOINTS],
+                                   const float velRadS[ROBOT_MAX_JOINTS],
+                                   uint8_t enableMask,
+                                   bool *anyLimitHit)
+{
+    if (anyLimitHit != nullptr)
+        *anyLimitHit = false;
+    if (!s_initialized)
+        return ROBOT_ERR_NOT_INITIALIZED;
+    if (posRad == nullptr || velRadS == nullptr)
+        return ROBOT_ERR_INVALID_PARAM;
+
+    RobotResult firstError = ROBOT_OK;
+    for (uint8_t i = 0U; i < ROBOT_MAX_JOINTS; ++i)
+    {
+        const uint8_t id = i + 1U;
+        if (!s_available[i])
+            continue;
+        if ((enableMask & (1U << i)) == 0U)
+        {
+            (void)Joint_Stop(id, false);
+            continue;
+        }
+        bool limitHit = false;
+        RobotResult res = Robot_FromJointResult(
+            Joint_StreamTargetRad(id, posRad[i], velRadS[i], ROS_TRACKING_KP, &limitHit));
+        if (limitHit && anyLimitHit != nullptr)
+            *anyLimitHit = true;
+        if (res != ROBOT_OK && firstError == ROBOT_OK)
+            firstError = res;
+    }
+    return firstError;
+}
+
+RobotResult Robot_GetAllStateRad(float posRad[ROBOT_MAX_JOINTS],
+                                 float velRadS[ROBOT_MAX_JOINTS],
+                                 bool *allHomed,
+                                 bool *anyRunning)
+{
+    if (!s_initialized)
+        return ROBOT_ERR_NOT_INITIALIZED;
+    if (posRad == nullptr || velRadS == nullptr)
+        return ROBOT_ERR_INVALID_PARAM;
+
+    bool homed = true;
+    bool running = false;
+    RobotResult firstError = ROBOT_OK;
+
+    for (uint8_t i = 0U; i < ROBOT_MAX_JOINTS; ++i)
+    {
+        const uint8_t id = i + 1U;
+        posRad[i] = 0.0f;
+        velRadS[i] = 0.0f;
+        if (!s_available[i])
+        {
+            homed = false;
+            continue;
+        }
+        if (Joint_IsRunning(id))
+            running = true;
+
+        JointResult jr = Joint_GetStateRad(id, &posRad[i], &velRadS[i]);
+        if (jr == JOINT_ERR_POSITION_UNKNOWN)
+            homed = false;
+        else if (jr != JOINT_OK && firstError == ROBOT_OK)
+            firstError = Robot_FromJointResult(jr);
+    }
+
+    if (allHomed != nullptr)
+        *allHomed = homed;
+    if (anyRunning != nullptr)
+        *anyRunning = running;
+    return firstError;
+}
+
+RobotResult Robot_SetZeroMask(uint8_t axisMask)
+{
+    if (!s_initialized)
+        return ROBOT_ERR_NOT_INITIALIZED;
+
+    RobotResult firstError = ROBOT_OK;
+    for (uint8_t i = 0U; i < ROBOT_MAX_JOINTS; ++i)
+    {
+        if (!s_available[i] || (axisMask & (1U << i)) == 0U)
+            continue;
+        RobotResult res = Robot_SetZero(i + 1U);
+        if (res != ROBOT_OK && firstError == ROBOT_OK)
+            firstError = res;
     }
     return firstError;
 }
