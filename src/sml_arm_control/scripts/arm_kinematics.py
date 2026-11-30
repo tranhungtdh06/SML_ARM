@@ -108,7 +108,7 @@ def compute_segment_duration(
     speed_scale: float = 1.0,
     min_duration: float = 0.25,
 ) -> float:
-    """Compute realistic trapezoidal-profile segment time (s) across all 6 joints."""
+    """Compute realistic cubic-spline segment time (s) respecting peak vel & accel."""
     s = max(0.05, float(speed_scale))
     worst = min_duration
     for qs, qe, vmax, amax in zip(q_start, q_end, JOINT_MAX_VELOCITIES, JOINT_MAX_ACCELS):
@@ -117,7 +117,10 @@ def compute_segment_duration(
             continue
         v = vmax * s
         a = amax * s
-        t = (dq / v + v / a) if dq >= (v * v / a) else 2.0 * math.sqrt(dq / a)
+        # For a zero-endpoint-velocity cubic spline: v_peak = 1.5 * dq / T, a_peak = 6 * dq / T^2
+        t_vel = 1.55 * dq / v
+        t_acc = math.sqrt(6.0 * dq / a)
+        t = max(t_vel, t_acc)
         if t > worst:
             worst = t
     return worst

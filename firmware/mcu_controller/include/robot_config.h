@@ -31,12 +31,12 @@
 // Per-joint calibrated defaults synchronized with
 // firmware/mcu_controller/tools/sml_arm_gui/calibration_profile.json & URDF limits.
 #define JOINT_DEFAULT_PPR       {1600U, 1600U, 1600U, 1600U, 1600U, 1600U}
-#define JOINT_DEFAULT_GEAR      {100.0f, 80.0f, 100.0f, 50.0f, 100.0f, 100.0f}
+#define JOINT_DEFAULT_GEAR      {100.0f, 80.0f, 100.0f, 50.0f, 50.0f, 50.0f}
 #define JOINT_DEFAULT_MIN_DEG   {-180.0f, -90.0f, -135.0f, -180.0f, -120.0f, -180.0f}
 #define JOINT_DEFAULT_MAX_DEG   {180.0f, 90.0f, 135.0f, 180.0f, 120.0f, 180.0f}
 #define JOINT_DEFAULT_INVERT    {false, false, false, false, false, false}
-#define JOINT_DEFAULT_SPEED_DPS {30.0f, 9.0f, 35.0f, 40.0f, 9.0f, 9.0f}
-#define JOINT_DEFAULT_ACCEL_DPS2 {17.75f, 6.75f, 20.75f, 25.75f, 6.75f, 6.75f}
+#define JOINT_DEFAULT_SPEED_DPS {30.00f, 30.00f, 30.00f, 30.00f, 30.00f, 30.00f}
+#define JOINT_DEFAULT_ACCEL_DPS2 {17.75f, 17.75f, 17.75f, 17.75f, 17.75f, 17.75f}
 #define JOINT_DEFAULT_LINEAR_DEG {0.45f, 0.45f, 0.45f, 0.45f, 0.45f, 0.45f}
 
 // ROS 2 real-time binary streaming configuration (single USB-UART @ 921600 baud).
