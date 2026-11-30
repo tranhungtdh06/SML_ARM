@@ -452,6 +452,6 @@ StepperResult Stepper_StreamTrack(uint8_t jointId, int32_t targetSteps, float ff
     if (motor->setSpeedInHz(cmdHz) != 0)
         return STEPPER_ERR_OUT_OF_RANGE;
 
-    const int rc = (vDes >= 0.0f) ? motor->runForward() : motor->runBackward();
+    const auto rc = (vDes >= 0.0f) ? motor->runForward() : motor->runBackward();
     return (rc == MOVE_OK) ? STEPPER_OK : STEPPER_ERR_DRIVER;
 }
