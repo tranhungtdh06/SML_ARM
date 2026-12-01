@@ -20,6 +20,9 @@ static bool s_motionValid[STEPPER_MAX_MOTORS] = {};
 static bool s_positionValid[STEPPER_MAX_MOTORS] = {};
 static bool s_streamMode[STEPPER_MAX_MOTORS] = {};
 static uint32_t s_streamAccel[STEPPER_MAX_MOTORS] = {};
+static int32_t s_lastStreamTarget[STEPPER_MAX_MOTORS] = {};
+static bool s_hasStreamTarget[STEPPER_MAX_MOTORS] = {};
+static uint32_t s_lastStreamSpeedHz[STEPPER_MAX_MOTORS] = {};
 static uint8_t s_stepPins[STEPPER_MAX_MOTORS] = {};
 static uint8_t s_dirPins[STEPPER_MAX_MOTORS] = {};
 static bool s_initialized = false;
@@ -83,6 +86,8 @@ StepperResult Stepper_Attach(uint8_t jointId, const StepperPins *pins)
     s_dirPins[index] = pins->dirPin;
     s_motionValid[index] = false;
     s_positionValid[index] = false;
+    s_hasStreamTarget[index] = false;
+    s_lastStreamSpeedHz[index] = 0U;
     return STEPPER_OK;
 }
 
@@ -192,6 +197,8 @@ StepperResult Stepper_SetZero(uint8_t jointId)
     // Establish a software zero at the current motor position.
     motor->setCurrentPosition(0);
     s_positionValid[jointId - 1U] = true;
+    s_hasStreamTarget[jointId - 1U] = false;
+    s_lastStreamSpeedHz[jointId - 1U] = 0U;
     return STEPPER_OK;
 }
 
@@ -205,6 +212,8 @@ StepperResult Stepper_InvalidatePosition(uint8_t jointId)
 
     // Invalidate the coordinate reference without moving the motor.
     s_positionValid[jointId - 1U] = false;
+    s_hasStreamTarget[jointId - 1U] = false;
+    s_lastStreamSpeedHz[jointId - 1U] = 0U;
     return STEPPER_OK;
 }
 
@@ -276,6 +285,8 @@ StepperResult Stepper_Stop(uint8_t jointId, bool hardStop)
         motor->stopMove();
     }
 
+    s_hasStreamTarget[jointId - 1U] = false;
+    s_lastStreamSpeedHz[jointId - 1U] = 0U;
     return STEPPER_OK;
 }
 
@@ -343,11 +354,15 @@ StepperResult Stepper_ConfigureStreaming(uint8_t jointId, bool enable, float acc
         if (accelSteps < 1U)
             accelSteps = 1U;
 
-        motor->setLinearAcceleration(0U);
+        motor->setLinearAcceleration(cfg->linearAccelerationSteps);
         if (motor->setAcceleration((int32_t)accelSteps) != 0)
             return STEPPER_ERR_DRIVER;
+        if (motor->setSpeedInHz(cfg->speedHz) != 0)
+            return STEPPER_ERR_OUT_OF_RANGE;
         motor->applySpeedAcceleration();
         s_streamAccel[index] = accelSteps;
+        s_lastStreamSpeedHz[index] = cfg->speedHz;
+        s_hasStreamTarget[index] = false;
         s_streamMode[index] = true;
     }
     else
@@ -359,6 +374,8 @@ StepperResult Stepper_ConfigureStreaming(uint8_t jointId, bool enable, float acc
             return STEPPER_ERR_OUT_OF_RANGE;
         motor->applySpeedAcceleration();
         s_streamAccel[index] = 0U;
+        s_hasStreamTarget[index] = false;
+        s_lastStreamSpeedHz[index] = 0U;
         s_streamMode[index] = false;
     }
     return STEPPER_OK;
@@ -368,6 +385,9 @@ StepperResult Stepper_StreamTrack(uint8_t jointId, int32_t targetSteps, float ff
                                   int32_t minSteps, int32_t maxSteps, uint32_t maxSpeedHz,
                                   float kp, bool *limitHit)
 {
+    (void)ffVelStepsPerSec;
+    (void)kp;
+
     if (limitHit != nullptr)
         *limitHit = false;
 
@@ -405,53 +425,31 @@ StepperResult Stepper_StreamTrack(uint8_t jointId, int32_t targetSteps, float ff
     }
 
     FastAccelStepper *motor = s_motors[index];
-    const int32_t curSteps = motor->getCurrentPosition();
-    const int32_t err = clampedTarget - curSteps;
-    const float curVel = (float)motor->getCurrentSpeedInMilliHz(true) / 1000.0f;
-    const uint32_t accelEff = (s_streamAccel[index] > 0U) ? s_streamAccel[index] : s_motion[index].accelerationSteps;
-    const float stopDist = (curVel * curVel) / (2.0f * (float)(accelEff > 0U ? accelEff : 1U));
-
-    float vDes = ffVelStepsPerSec + kp * (float)err;
-    if (vDes > (float)maxSpeedHz)
-        vDes = (float)maxSpeedHz;
-    else if (vDes < -(float)maxSpeedHz)
-        vDes = -(float)maxSpeedHz;
-
-    const float minTrackHz = 15.0f;
-    const bool nearStop = (fabsf(ffVelStepsPerSec) < minTrackHz) && (abs(err) <= (int32_t)stopDist + 24);
-    const bool nearUpperBound = (vDes > 0.0f) && ((int64_t)curSteps + (int64_t)stopDist + 8 >= (int64_t)maxSteps);
-    const bool nearLowerBound = (vDes < 0.0f) && ((int64_t)curSteps - (int64_t)stopDist - 8 <= (int64_t)minSteps);
-
-    if (nearStop || nearUpperBound || nearLowerBound)
+    if (maxSpeedHz != s_lastStreamSpeedHz[index])
     {
-        if (err == 0 && !motor->isRunning())
-            return STEPPER_OK;
-
-        float settleF = fmaxf(minTrackHz, fminf((float)maxSpeedHz, fabsf(vDes) + 20.0f));
-        uint32_t settleHz = (uint32_t)lroundf(settleF);
-        if (settleHz < 1U)
-            settleHz = 1U;
-        if (motor->setSpeedInHz(settleHz) != 0)
+        if (motor->setSpeedInHz(maxSpeedHz) != 0)
             return STEPPER_ERR_OUT_OF_RANGE;
-        return (motor->moveTo(clampedTarget) == MOVE_OK) ? STEPPER_OK : STEPPER_ERR_DRIVER;
+        s_lastStreamSpeedHz[index] = maxSpeedHz;
     }
 
-    if (fabsf(vDes) < minTrackHz)
+    const int32_t curSteps = motor->getCurrentPosition();
+    if (curSteps == clampedTarget && !motor->isRunning())
     {
-        if (abs(err) <= 1 && !motor->isRunning())
-            return STEPPER_OK;
-        vDes = (err >= 0) ? minTrackHz : -minTrackHz;
+        s_lastStreamTarget[index] = clampedTarget;
+        s_hasStreamTarget[index] = true;
+        return STEPPER_OK;
     }
 
-    uint32_t cmdHz = (uint32_t)lroundf(fabsf(vDes));
-    if (cmdHz < 1U)
-        cmdHz = 1U;
-    if (cmdHz > maxSpeedHz)
-        cmdHz = maxSpeedHz;
+    // Avoid disturbing the active deceleration/acceleration ramp when the target has not changed.
+    if (s_hasStreamTarget[index] && s_lastStreamTarget[index] == clampedTarget && motor->isRunning())
+        return STEPPER_OK;
 
-    if (motor->setSpeedInHz(cmdHz) != 0)
-        return STEPPER_ERR_OUT_OF_RANGE;
-
-    const auto rc = (vDes >= 0.0f) ? motor->runForward() : motor->runBackward();
-    return (rc == MOVE_OK) ? STEPPER_OK : STEPPER_ERR_DRIVER;
+    const auto rc = motor->moveTo(clampedTarget);
+    if (rc == MOVE_OK)
+    {
+        s_lastStreamTarget[index] = clampedTarget;
+        s_hasStreamTarget[index] = true;
+        return STEPPER_OK;
+    }
+    return STEPPER_ERR_DRIVER;
 }

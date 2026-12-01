@@ -32,24 +32,24 @@ arm_trajectory_controller:
     allow_integration_in_goal_trajectories: true
     constraints:
       stopped_velocity_tolerance: 0.03
-      goal_time: 1.5
+      goal_time: 3.0
       dof_joint1:
-        trajectory: 0.12
+        trajectory: 0.50
         goal: 0.025
       dof_joint2:
-        trajectory: 0.12
+        trajectory: 0.50
         goal: 0.025
       dof_joint3:
-        trajectory: 0.12
+        trajectory: 0.50
         goal: 0.025
       dof_joint4:
-        trajectory: 0.12
+        trajectory: 0.50
         goal: 0.025
       dof_joint5:
-        trajectory: 0.12
+        trajectory: 0.50
         goal: 0.025
       dof_joint6:
-        trajectory: 0.12
+        trajectory: 0.50
         goal: 0.025
 
 gripper_controller:
