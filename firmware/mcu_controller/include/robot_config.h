@@ -43,8 +43,9 @@
 #define ROS_SERIAL_BAUD_RATE 921600U
 #define ROS_STREAM_RATE_HZ 100U
 #define ROS_WATCHDOG_TIMEOUT_MS 250U
-#define ROS_TRACKING_KP 18.0f
+// Streaming uses step-based FastAccelStepper::moveTo() without KP velocity tracking.
+#define ROS_TRACKING_KP 0.0f
 #define ROS_MIN_TRACK_SPEED_HZ 15U
-#define ROS_STREAM_ACCEL_MULT 2.0f
+#define ROS_STREAM_ACCEL_MULT 1.0f
 
 #endif // ROBOT_CONFIG_H

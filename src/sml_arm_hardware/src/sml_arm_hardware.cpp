@@ -270,6 +270,10 @@ hardware_interface::CallbackReturn SmlArmHardware::on_activate(
       }
       RCLCPP_INFO(get_logger(), "auto_zero:=true zeroed all 6 arm joints at current pose.");
       std::lock_guard<std::mutex> lk(state_mtx_);
+      for (size_t i = 0; i < SML_ARM_DOF; ++i) {
+        latest_state_.joint_pos_rad[i] = 0.0f;
+        latest_state_.joint_vel_rad_s[i] = 0.0f;
+      }
       st = latest_state_;
     } else {
       RCLCPP_ERROR(
@@ -711,6 +715,26 @@ void SmlArmHardware::handle_set_zero_srv(
 {
   std::string msg;
   const bool ok = send_control_request(SML_MSG_HOME, 0x3FU, 0U, msg);
+  if (ok) {
+    {
+      std::lock_guard<std::mutex> slk(state_mtx_);
+      for (size_t i = 0; i < SML_ARM_DOF; ++i) {
+        latest_state_.joint_pos_rad[i] = 0.0f;
+        latest_state_.joint_vel_rad_s[i] = 0.0f;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> clk(cmd_mtx_);
+      for (size_t i = 0; i < SML_ARM_DOF; ++i) {
+        prev_cmd_rad_[i] = 0.0;
+        ff_vel_rad_s_[i] = 0.0;
+        pending_cmd_.joint_pos_rad[i] = 0.0f;
+        pending_cmd_.joint_vel_rad_s[i] = 0.0f;
+      }
+      cmd_dirty_ = true;
+    }
+    cmd_cv_.notify_one();
+  }
   res->success = ok;
   res->message = ok ? "All 6 arm joints zeroed (SML_STATUS_HOMED)." : msg;
 }
@@ -732,6 +756,27 @@ void SmlArmHardware::handle_clear_estop_srv(
 {
   std::string msg;
   const bool ok = send_control_request(SML_MSG_ESTOP, 0x7FU, 0U, msg);
+  if (ok) {
+    SmlArmStateFrame st {};
+    {
+      std::lock_guard<std::mutex> slk(state_mtx_);
+      st = latest_state_;
+    }
+    {
+      std::lock_guard<std::mutex> clk(cmd_mtx_);
+      for (size_t i = 0; i < SML_ARM_DOF; ++i) {
+        const double pos = static_cast<double>(st.joint_pos_rad[i]);
+        prev_cmd_rad_[i] = pos;
+        ff_vel_rad_s_[i] = 0.0;
+        pending_cmd_.joint_pos_rad[i] = st.joint_pos_rad[i];
+        pending_cmd_.joint_vel_rad_s[i] = 0.0f;
+      }
+      pending_cmd_.enable_mask = 0x7FU;
+      cmd_dirty_ = true;
+    }
+    hw_active_.store(true, std::memory_order_release);
+    cmd_cv_.notify_one();
+  }
   res->success = ok;
   res->message = ok ? "ESP32-S3 E-Stop cleared (coordinates synced)." : msg;
 }
