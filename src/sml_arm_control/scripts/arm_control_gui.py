@@ -48,6 +48,7 @@ from arm_kinematics import (  # noqa: E402
     clamp_joints,
     compute_fk_local,
     compute_ik_local,
+    compute_jacobian_metrics,
     compute_segment_duration,
     duration_from_seconds,
     matrix_to_quat,
@@ -600,9 +601,11 @@ class RosBridgeWorker(QtCore.QObject):
             return
         traj = JointTrajectory()
         traj.joint_names = list(ARM_JOINTS)
-        for positions, t_sec in waypoints:
+        for idx, (positions, t_sec) in enumerate(waypoints):
             pt = JointTrajectoryPoint()
             pt.positions = [float(p) for p in positions]
+            if idx == len(waypoints) - 1:
+                pt.velocities = [0.0] * 6
             pt.time_from_start = duration_from_seconds(max(0.04, float(t_sec)))
             traj.points.append(pt)
         self._rt_traj_pub.publish(traj)
@@ -766,6 +769,7 @@ class RosBridgeWorker(QtCore.QObject):
         req.pipeline_id = pipeline
         if planner_id:
             req.planner_id = planner_id
+        req.start_state.is_diff = True
         req.num_planning_attempts = 5
         req.allowed_planning_time = 5.0
         req.max_velocity_scaling_factor = max(0.05, min(1.0, vel_scale))
@@ -809,6 +813,7 @@ class RosBridgeWorker(QtCore.QObject):
         req.pipeline_id = pipeline
         if planner_id:
             req.planner_id = planner_id
+        req.start_state.is_diff = True
         req.num_planning_attempts = 5
         req.allowed_planning_time = 5.0
         req.max_velocity_scaling_factor = max(0.05, min(1.0, vel_scale))
@@ -971,6 +976,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_vel.setSingleStep(5)
         self.spin_vel.setValue(100)
         top_bar.addWidget(self.spin_vel)
+
+        top_bar.addWidget(QtWidgets.QLabel('Generator:'))
+        self.cmb_generator = QtWidgets.QComboBox()
+        self.cmb_generator.addItems([
+            'MoveIt: OMPL + Ruckig',
+            'MoveIt: OMPL + TOTG',
+            'MoveIt: Pilz PTP',
+            'Direct: ros2_control (Cubic)',
+        ])
+        self.cmb_generator.setToolTip(
+            'Trajectory generator used by Presets, Solve & Execute IK, Waypoint Sequencer, and Pick & Place Demo.'
+        )
+        self.cmb_generator.currentIndexChanged.connect(self._on_generator_changed)
+        top_bar.addWidget(self.cmb_generator)
 
         self.chk_live_jog = QtWidgets.QCheckBox('Real-Time Jog (Instant)')
         self.chk_live_jog.setChecked(True)
@@ -1176,6 +1195,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_fk_base.setStyleSheet('font-family: monospace; font-size: 11px; color: #94a3b8;')
         self.lbl_fk_moveit = QtWidgets.QLabel('MoveIt /compute_fk: click Verify to query move_group')
         self.lbl_fk_moveit.setStyleSheet('font-family: monospace; font-size: 11px; color: #2dd4bf;')
+        self.lbl_singularity = QtWidgets.QLabel('Jacobian: --')
+        self.lbl_singularity.setStyleSheet('font-family: monospace; font-size: 11px; color: #6ee7b7;')
 
         btn_verify_fk = QtWidgets.QPushButton('Verify Actual Pose via MoveIt /compute_fk')
         btn_verify_fk.clicked.connect(lambda: self.bridge.verify_moveit_fk(self._actual_joints))
@@ -1183,6 +1204,7 @@ class MainWindow(QtWidgets.QMainWindow):
         fk_lay.addWidget(self.lbl_fk_world)
         fk_lay.addWidget(self.lbl_fk_base)
         fk_lay.addWidget(self.lbl_fk_moveit)
+        fk_lay.addWidget(self.lbl_singularity)
         fk_lay.addWidget(btn_verify_fk)
         layout.addWidget(fk_grp)
 
@@ -1263,7 +1285,8 @@ class MainWindow(QtWidgets.QMainWindow):
         opt_row.addWidget(self.cmb_ik_solver)
         opt_row.addWidget(QtWidgets.QLabel('Pipeline:'))
         self.cmb_pipeline = QtWidgets.QComboBox()
-        self.cmb_pipeline.addItems(['ompl', 'pilz_industrial_motion_planner'])
+        self.cmb_pipeline.addItems(['ompl', 'ompl_totg', 'pilz_industrial_motion_planner'])
+        self.cmb_pipeline.currentTextChanged.connect(self._on_pipeline_changed)
         opt_row.addWidget(self.cmb_pipeline)
         ik_v.addLayout(opt_row)
 
@@ -1529,6 +1552,17 @@ class MainWindow(QtWidgets.QMainWindow):
             f'RPY=[{rw:+.1f}°, {pw:+.1f}°, {yaw_w:+.1f}°]'
         )
         self.lbl_fk_base.setText(f'Base  -> EE : XYZ=[{xb:+.4f}, {yb:+.4f}, {zb:+.4f}] m')
+        if hasattr(self, 'lbl_singularity'):
+            sigma_min, _, cond = compute_jacobian_metrics(self._actual_joints, frame='world')
+            if cond > 80.0 or sigma_min < 0.015:
+                self.lbl_singularity.setStyleSheet('font-family: monospace; font-size: 11px; color: #fca5a5; font-weight: bold;')
+                self.lbl_singularity.setText(f'Jacobian: NEAR SINGULARITY (κ={cond:.1f}, σ_min={sigma_min:.4f})')
+            elif cond >= 30.0:
+                self.lbl_singularity.setStyleSheet('font-family: monospace; font-size: 11px; color: #fcd34d;')
+                self.lbl_singularity.setText(f'Jacobian: CAUTION (κ={cond:.1f}, σ_min={sigma_min:.3f})')
+            else:
+                self.lbl_singularity.setStyleSheet('font-family: monospace; font-size: 11px; color: #6ee7b7;')
+                self.lbl_singularity.setText(f'Jacobian: OK (κ={cond:.1f}, σ_min={sigma_min:.3f})')
 
     def _on_fk_verified(self, xyz, rpy, quat, source: str) -> None:
         del quat
@@ -1552,13 +1586,17 @@ class MainWindow(QtWidgets.QMainWindow):
             abs(t - a) / max(1e-3, vmax * vel_scale)
             for t, a, vmax in zip(self._target_joints, self._actual_joints, JOINT_MAX_VELOCITIES)
         )
-        return lag_s > 0.22
+        return lag_s > 0.45
 
     def _build_cartesian_line_waypoints(
-        self, target_xyz: Sequence[float], target_rpy: Sequence[float], q_target: Sequence[float]
+        self,
+        target_xyz: Sequence[float],
+        target_rpy: Sequence[float],
+        q_target: Sequence[float],
+        speed_mult: float = 1.0,
     ) -> List[Tuple[List[float], float]]:
         """Interpolate straight-line Cartesian waypoints from actual pose to target pose."""
-        vel_scale = max(0.05, self.spin_vel.value() / 100.0)
+        vel_scale = max(0.05, (self.spin_vel.value() / 100.0) * max(0.1, float(speed_mult)))
         q_start = list(self._actual_joints if self._first_js_received else self._target_joints)
         fk_start = compute_fk_local(q_start, frame='world')
         xyz0 = fk_start['xyz']
@@ -1568,10 +1606,9 @@ class MainWindow(QtWidgets.QMainWindow):
         drpy = [math.atan2(math.sin(b - a), math.cos(b - a)) for a, b in zip(rpy0, target_rpy)]
         rot_dist = max(abs(d) for d in drpy)
 
-        n_sub = max(1, min(12, int(math.ceil(max(cart_dist / 0.004, rot_dist / math.radians(2.0))))))
-        waypoints: List[Tuple[List[float], float]] = []
+        n_sub = max(1, min(6, int(math.ceil(max(cart_dist / 0.010, rot_dist / math.radians(4.0))))))
+        q_list: List[List[float]] = []
         q_prev = q_start
-        t_cum = 0.0
         for step_i in range(1, n_sub):
             alpha = step_i / float(n_sub)
             xi = [a + alpha * (b - a) for a, b in zip(xyz0, target_xyz)]
@@ -1582,13 +1619,25 @@ class MainWindow(QtWidgets.QMainWindow):
             if not ok_sub:
                 continue
             q_sub_list = [float(v) for v in q_sub]
-            t_cum += compute_segment_duration(q_prev, q_sub_list, speed_scale=vel_scale, min_duration=0.04)
-            waypoints.append((q_sub_list, t_cum))
+            q_list.append(q_sub_list)
             q_prev = q_sub_list
 
-        q_end = [float(v) for v in q_target]
-        t_cum += compute_segment_duration(q_prev, q_end, speed_scale=vel_scale, min_duration=0.04)
-        waypoints.append((q_end, t_cum))
+        q_list.append([float(v) for v in q_target])
+
+        # Time each sub-segment by continuous velocity rather than rest-to-rest cubic timing
+        waypoints: List[Tuple[List[float], float]] = []
+        q_prev = q_start
+        t_cum = 0.0
+        for idx, q_wp in enumerate(q_list):
+            dt_vel = max(
+                abs(b - a) / max(1e-3, vmax * vel_scale)
+                for a, b, vmax in zip(q_prev, q_wp, JOINT_MAX_VELOCITIES)
+            )
+            dt_seg = max(0.03 if idx < len(q_list) - 1 else 0.06, dt_vel)
+            t_cum += dt_seg
+            waypoints.append((q_wp, t_cum))
+            q_prev = q_wp
+
         return waypoints
 
     def _cartesian_jog(self, axis_idx: int, sign: int, is_linear: bool) -> None:
@@ -1624,6 +1673,23 @@ class MainWindow(QtWidgets.QMainWindow):
                 f'rot_err={math.degrees(rot_err):.1f}°).'
             )
             return
+
+        max_jump_deg = math.degrees(max(abs(a - b) for a, b in zip(q_sol, self._target_joints)))
+        if max_jump_deg > 18.0:
+            msg = f'Blocked Cartesian jog: joint jump {max_jump_deg:.1f}° (wrist flip / singularity).'
+            self.lbl_ik_status.setText(f'IK Status: {msg}')
+            self._log(f'WARN: {msg}')
+            return
+
+        _, _, cur_cond = compute_jacobian_metrics(self._target_joints, frame='world')
+        new_sigma, _, new_cond = compute_jacobian_metrics(q_sol, frame='world')
+        if (new_cond > 150.0 or new_sigma < 0.01) and (new_cond >= cur_cond):
+            msg = f'Blocked Cartesian jog: approaching singularity (κ={new_cond:.1f}, σ_min={new_sigma:.4f}).'
+            self.lbl_ik_status.setText(f'IK Status: {msg}')
+            self._log(f'WARN: {msg}')
+            return
+
+        speed_mult = max(0.35, 40.0 / new_cond) if new_cond > 40.0 else 1.0
         self._cart_ref_pose = (list(xyz), list(rpy))
         self._target_joints = [float(v) for v in q_sol]
         self._sync_target_widgets()
@@ -1633,7 +1699,9 @@ class MainWindow(QtWidgets.QMainWindow):
             sp.blockSignals(False)
         if self.chk_live_jog.isChecked():
             self._mark_manual_jog(stream_rt=False)
-            waypoints = self._build_cartesian_line_waypoints(xyz, rpy, self._target_joints)
+            waypoints = self._build_cartesian_line_waypoints(
+                xyz, rpy, self._target_joints, speed_mult=speed_mult
+            )
             self.bridge.stream_joint_trajectory_rt(waypoints)
         else:
             self._mark_manual_jog(stream_rt=False)
@@ -1658,7 +1726,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._target_joints = list(clamp_joints(joints))
             if self._execute_next_ik:
                 self._execute_next_ik = False
-                self._execute_target_joints()
+                self._execute_with_selected_generator(self._target_joints, self.spin_duration.value())
             else:
                 self._preview_staged = True
                 self._manual_target_pending = False
@@ -1667,6 +1735,59 @@ class MainWindow(QtWidgets.QMainWindow):
             self._execute_next_ik = False
 
     # --- Execution & Presets ---
+    def _selected_generator_spec(self) -> Tuple[str, str, str]:
+        """Return (mode, pipeline_id, planner_id) for the active Generator selector."""
+        idx = self.cmb_generator.currentIndex() if hasattr(self, 'cmb_generator') else 0
+        if idx == 0:
+            return ('moveit', 'ompl', 'RRTConnect')
+        if idx == 1:
+            return ('moveit', 'ompl_totg', 'RRTConnect')
+        if idx == 2:
+            return ('moveit', 'pilz_industrial_motion_planner', 'PTP')
+        return ('cubic', '', '')
+
+    def _on_generator_changed(self, _index: int) -> None:
+        if self._updating_widgets or not hasattr(self, 'cmb_pipeline'):
+            return
+        mode, pipeline, _ = self._selected_generator_spec()
+        if mode == 'moveit':
+            self._updating_widgets = True
+            self.cmb_pipeline.setCurrentText(pipeline)
+            self._updating_widgets = False
+        self._log(f'Trajectory generator set to: {self.cmb_generator.currentText()}')
+
+    def _on_pipeline_changed(self, pipeline: str) -> None:
+        if self._updating_widgets or not hasattr(self, 'cmb_generator'):
+            return
+        mapping = {
+            'ompl': 0,
+            'ompl_totg': 1,
+            'pilz_industrial_motion_planner': 2,
+        }
+        if pipeline in mapping and self.cmb_generator.currentIndex() != 3:
+            self._updating_widgets = True
+            self.cmb_generator.setCurrentIndex(mapping[pipeline])
+            self._updating_widgets = False
+
+    def _execute_with_selected_generator(self, joints: Sequence[float], duration_sec: float) -> None:
+        """Execute a joint goal using the chosen Generator (MoveIt Ruckig/TOTG/Pilz or Direct Cubic)."""
+        self._stage_execution_target_ui()
+        mode, pipeline, planner_id = self._selected_generator_spec()
+        if mode == 'moveit':
+            if self.bridge._moveit_client is not None and self.bridge._moveit_client.server_is_ready():
+                self.bridge.moveit_plan_and_execute_joints(
+                    joints,
+                    self.spin_vel.value() / 100.0,
+                    pipeline=pipeline,
+                    planner_id=planner_id,
+                )
+                return
+            self._log(
+                f'WARN: MoveIt /move_action offline for "{self.cmb_generator.currentText()}" — '
+                'falling back to Direct ros2_control (Cubic).'
+            )
+        self.bridge.send_joint_trajectory(joints, duration_sec)
+
     def _execute_target_joints(self) -> None:
         self._stage_execution_target_ui()
         self.bridge.send_joint_trajectory(self._target_joints, self.spin_duration.value())
@@ -1674,7 +1795,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _moveit_execute_target_joints(self) -> None:
         self._stage_execution_target_ui()
         pipeline = self.cmb_pipeline.currentText()
-        planner_id = 'PTP' if pipeline == 'pilz_industrial_motion_planner' else ''
+        planner_id = 'PTP' if pipeline == 'pilz_industrial_motion_planner' else 'RRTConnect'
         self.bridge.moveit_plan_and_execute_joints(
             self._target_joints, self.spin_vel.value() / 100.0, pipeline=pipeline, planner_id=planner_id
         )
@@ -1686,7 +1807,7 @@ class MainWindow(QtWidgets.QMainWindow):
         xyz = [self.ik_spins[0].value(), self.ik_spins[1].value(), self.ik_spins[2].value()]
         rpy = [math.radians(self.ik_spins[i].value()) for i in (3, 4, 5)]
         pipeline = self.cmb_pipeline.currentText()
-        planner_id = 'PTP' if pipeline == 'pilz_industrial_motion_planner' else ''
+        planner_id = 'PTP' if pipeline == 'pilz_industrial_motion_planner' else 'RRTConnect'
         self.bridge.moveit_plan_and_execute_pose(
             xyz,
             rpy,
@@ -1700,7 +1821,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._target_joints = list(POSES[name])
         self._log(f'Preset "{name}" loaded.')
         if execute:
-            self._execute_target_joints()
+            self._execute_with_selected_generator(self._target_joints, self.spin_duration.value())
         else:
             self._preview_staged = True
             self._manual_target_pending = False
@@ -1794,8 +1915,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._stage_execution_target_ui()
         if grip_mm is not None:
             self._set_gripper_width(grip_mm / 1000.0, publish=True)
-        self.bridge.send_joint_trajectory(joints, dur)
-        self._log(f'Moving to waypoint {name}.')
+        self._execute_with_selected_generator(joints, dur)
+        self._log(f'Moving to waypoint {name} ({self.cmb_generator.currentText()}).')
 
     def _delete_selected_waypoint(self) -> None:
         row = self.tbl_waypoints.currentRow()
@@ -1873,7 +1994,7 @@ class MainWindow(QtWidgets.QMainWindow):
             # Pure gripper actuation step: wait settle duration then advance
             QtCore.QTimer.singleShot(int(max(0.2, dur) * 1000), self._advance_gripper_sequence_step)
         else:
-            self.bridge.send_joint_trajectory(joints, dur)
+            self._execute_with_selected_generator(joints, dur)
 
     def _advance_gripper_sequence_step(self) -> None:
         if self._sequence_running:

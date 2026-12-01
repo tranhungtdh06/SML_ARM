@@ -35,8 +35,8 @@
 #define JOINT_DEFAULT_MIN_DEG   {-180.0f, -90.0f, -135.0f, -180.0f, -120.0f, -180.0f}
 #define JOINT_DEFAULT_MAX_DEG   {180.0f, 90.0f, 135.0f, 180.0f, 120.0f, 180.0f}
 #define JOINT_DEFAULT_INVERT    {false, false, false, false, false, false}
-#define JOINT_DEFAULT_SPEED_DPS {30.00f, 30.00f, 30.00f, 30.00f, 30.00f, 30.00f}
-#define JOINT_DEFAULT_ACCEL_DPS2 {17.75f, 17.75f, 17.75f, 17.75f, 17.75f, 17.75f}
+#define JOINT_DEFAULT_SPEED_DPS {25.00f, 20.00f, 25.00f, 40.00f, 40.00f, 40.00f}
+#define JOINT_DEFAULT_ACCEL_DPS2 {17.75f, 15.00f, 17.75f, 30.00f, 30.00f, 30.00f}
 #define JOINT_DEFAULT_LINEAR_DEG {0.45f, 0.45f, 0.45f, 0.45f, 0.45f, 0.45f}
 
 // ROS 2 real-time binary streaming configuration (single USB-UART @ 921600 baud).

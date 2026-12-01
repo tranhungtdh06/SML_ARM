@@ -24,43 +24,43 @@
           <!-- Calibrated per-joint defaults matching firmware/mcu_controller/tools/sml_arm_gui/calibration_profile.json -->
           <param name="steps_per_rev_1">1600</param>
           <param name="gear_ratio_1">100.0</param>
-          <param name="max_vel_1">0.5236</param>
+          <param name="max_vel_1">0.4363</param>
           <param name="max_accel_1">0.3098</param>
           <param name="min_angle_1">-3.14159</param>
           <param name="max_angle_1">3.14159</param>
 
           <param name="steps_per_rev_2">1600</param>
           <param name="gear_ratio_2">80.0</param>
-          <param name="max_vel_2">0.5236</param>
-          <param name="max_accel_2">0.3098</param>
+          <param name="max_vel_2">0.3491</param>
+          <param name="max_accel_2">0.2618</param>
           <param name="min_angle_2">-1.5708</param>
           <param name="max_angle_2">1.5708</param>
 
           <param name="steps_per_rev_3">1600</param>
           <param name="gear_ratio_3">100.0</param>
-          <param name="max_vel_3">0.5236</param>
+          <param name="max_vel_3">0.4363</param>
           <param name="max_accel_3">0.3098</param>
           <param name="min_angle_3">-2.35619</param>
           <param name="max_angle_3">2.35619</param>
 
           <param name="steps_per_rev_4">1600</param>
           <param name="gear_ratio_4">50.0</param>
-          <param name="max_vel_4">0.5236</param>
-          <param name="max_accel_4">0.3098</param>
+          <param name="max_vel_4">0.6981</param>
+          <param name="max_accel_4">0.5236</param>
           <param name="min_angle_4">-3.14159</param>
           <param name="max_angle_4">3.14159</param>
 
           <param name="steps_per_rev_5">1600</param>
           <param name="gear_ratio_5">50.0</param>
-          <param name="max_vel_5">0.5236</param>
-          <param name="max_accel_5">0.3098</param>
+          <param name="max_vel_5">0.6981</param>
+          <param name="max_accel_5">0.5236</param>
           <param name="min_angle_5">-2.0944</param>
           <param name="max_angle_5">2.0944</param>
 
           <param name="steps_per_rev_6">1600</param>
           <param name="gear_ratio_6">50.0</param>
-          <param name="max_vel_6">0.5236</param>
-          <param name="max_accel_6">0.3098</param>
+          <param name="max_vel_6">0.6981</param>
+          <param name="max_accel_6">0.5236</param>
           <param name="min_angle_6">-3.14159</param>
           <param name="max_angle_6">3.14159</param>
         </xacro:if>

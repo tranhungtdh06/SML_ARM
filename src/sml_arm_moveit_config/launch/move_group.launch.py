@@ -18,7 +18,7 @@ def build_moveit_config():
         .trajectory_execution(file_path='config/moveit_controllers.yaml')
         .planning_pipelines(
             default_planning_pipeline='ompl',
-            pipelines=['ompl', 'pilz_industrial_motion_planner'],
+            pipelines=['ompl', 'ompl_totg', 'pilz_industrial_motion_planner'],
         )
         .pilz_cartesian_limits(file_path='config/pilz_cartesian_limits.yaml')
         .to_moveit_configs()

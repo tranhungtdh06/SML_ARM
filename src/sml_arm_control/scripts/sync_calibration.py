@@ -71,11 +71,14 @@ def _update_urdf_macro(xacro_path: str, specs: Dict[int, Tuple[int, float, float
 
     for j in range(1, 7):
         _, _, _, _, spd_rad, _ = specs[j]
+        # Give URDF <limit velocity> high physics headroom above calibrated operating speed so Gazebo Harmonic
+        # DART physics never latches at the hard velocity clamp during MoveIt or RT-jog transients.
+        urdf_vel = max(6.2832, spd_rad * 10.0)
         pattern = re.compile(
             rf'(<joint name="\$\{{prefix\}}dof_joint{j}" type="revolute">.*?<limit [^>]*velocity=")[^"]+("/>)',
             re.DOTALL,
         )
-        text, count = pattern.subn(rf'\g<1>{spd_rad:.4f}\g<2>', text, count=1)
+        text, count = pattern.subn(rf'\g<1>{urdf_vel:.4f}\g<2>', text, count=1)
         if count != 1:
             raise RuntimeError(f'Failed to update dof_joint{j} velocity limit in {xacro_path}')
 

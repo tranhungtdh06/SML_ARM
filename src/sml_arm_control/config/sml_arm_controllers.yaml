@@ -33,6 +33,27 @@ arm_trajectory_controller:
     allow_partial_joints_goal: false
     allow_nonzero_velocity_at_trajectory_end: true
     allow_integration_in_goal_trajectories: true
+    constraints:
+      stopped_velocity_tolerance: 0.05
+      goal_time: 2.0
+      dof_joint1:
+        trajectory: 0.25
+        goal: 0.05
+      dof_joint2:
+        trajectory: 0.25
+        goal: 0.05
+      dof_joint3:
+        trajectory: 0.25
+        goal: 0.05
+      dof_joint4:
+        trajectory: 0.25
+        goal: 0.05
+      dof_joint5:
+        trajectory: 0.25
+        goal: 0.05
+      dof_joint6:
+        trajectory: 0.25
+        goal: 0.05
 
 arm_position_controller:
   ros__parameters:
