@@ -147,6 +147,16 @@ hardware_interface::CallbackReturn SmlArmHardware::on_configure(
         get_state_interface_handle(arm_joint_names_[i] + "/" + hardware_interface::HW_IF_VELOCITY);
       arm_pos_cmd_h_[i] =
         get_command_interface_handle(arm_joint_names_[i] + "/" + hardware_interface::HW_IF_POSITION);
+      try {
+        arm_vel_cmd_h_[i] =
+          get_command_interface_handle(arm_joint_names_[i] + "/" + hardware_interface::HW_IF_VELOCITY);
+      } catch (const std::exception &) {
+        arm_vel_cmd_h_[i].reset();
+        RCLCPP_WARN(
+          get_logger(),
+          "Velocity command interface not found for %s; falling back to finite-difference velocity.",
+          arm_joint_names_[i].c_str());
+      }
     }
     for (size_t i = 0; i < SML_GRIPPER_JOINTS; ++i) {
       if (!grip_joint_names_[i].empty()) {
@@ -292,6 +302,9 @@ hardware_interface::CallbackReturn SmlArmHardware::on_activate(
       (void)set_state(arm_pos_state_h_[i], pos, true);
       (void)set_state(arm_vel_state_h_[i], 0.0, true);
       (void)set_command(arm_pos_cmd_h_[i], pos, true);
+      if (arm_vel_cmd_h_[i]) {
+        (void)set_command(arm_vel_cmd_h_[i], 0.0, true);
+      }
       prev_cmd_rad_[i] = pos;
       ff_vel_rad_s_[i] = 0.0;
       pending_cmd_.joint_pos_rad[i] = static_cast<float>(pos);
@@ -405,10 +418,19 @@ hardware_interface::return_type SmlArmHardware::write(
       target = prev_cmd_rad_[i];
     }
 
-    const double raw_vel = (target - prev_cmd_rad_[i]) / dt;
     const double vmax = static_cast<double>(joint_cfgs_[i].max_vel_rad_s);
-    const double clamped_vel = std::clamp(raw_vel, -vmax, vmax);
-    ff_vel_rad_s_[i] = 0.45 * clamped_vel + 0.55 * ff_vel_rad_s_[i];
+    double vel_cmd = 0.0;
+    if (arm_vel_cmd_h_[i] && get_command(arm_vel_cmd_h_[i], vel_cmd, false) && std::isfinite(vel_cmd)) {
+      ff_vel_rad_s_[i] = std::clamp(vel_cmd, -vmax, vmax);
+    } else {
+      const double raw_vel = (target - prev_cmd_rad_[i]) / dt;
+      if (std::abs(raw_vel) < 1e-4) {
+        ff_vel_rad_s_[i] = 0.0;
+      } else {
+        const double clamped_vel = std::clamp(raw_vel, -vmax, vmax);
+        ff_vel_rad_s_[i] = 0.45 * clamped_vel + 0.55 * ff_vel_rad_s_[i];
+      }
+    }
     prev_cmd_rad_[i] = target;
 
     cmd_pos[i] = static_cast<float>(target);

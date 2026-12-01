@@ -68,6 +68,9 @@
 
       <joint name="${prefix}dof_joint1">
         <command_interface name="position"/>
+        <xacro:if value="${not use_sim and not use_fake_hardware}">
+          <command_interface name="velocity"/>
+        </xacro:if>
         <state_interface name="position">
           <param name="initial_value">0.0</param>
         </state_interface>
@@ -76,6 +79,9 @@
 
       <joint name="${prefix}dof_joint2">
         <command_interface name="position"/>
+        <xacro:if value="${not use_sim and not use_fake_hardware}">
+          <command_interface name="velocity"/>
+        </xacro:if>
         <state_interface name="position">
           <param name="initial_value">0.0</param>
         </state_interface>
@@ -84,6 +90,9 @@
 
       <joint name="${prefix}dof_joint3">
         <command_interface name="position"/>
+        <xacro:if value="${not use_sim and not use_fake_hardware}">
+          <command_interface name="velocity"/>
+        </xacro:if>
         <state_interface name="position">
           <param name="initial_value">0.0</param>
         </state_interface>
@@ -92,6 +101,9 @@
 
       <joint name="${prefix}dof_joint4">
         <command_interface name="position"/>
+        <xacro:if value="${not use_sim and not use_fake_hardware}">
+          <command_interface name="velocity"/>
+        </xacro:if>
         <state_interface name="position">
           <param name="initial_value">0.0</param>
         </state_interface>
@@ -100,6 +112,9 @@
 
       <joint name="${prefix}dof_joint5">
         <command_interface name="position"/>
+        <xacro:if value="${not use_sim and not use_fake_hardware}">
+          <command_interface name="velocity"/>
+        </xacro:if>
         <state_interface name="position">
           <param name="initial_value">0.0</param>
         </state_interface>
@@ -108,6 +123,9 @@
 
       <joint name="${prefix}dof_joint6">
         <command_interface name="position"/>
+        <xacro:if value="${not use_sim and not use_fake_hardware}">
+          <command_interface name="velocity"/>
+        </xacro:if>
         <state_interface name="position">
           <param name="initial_value">0.0</param>
         </state_interface>
