@@ -100,6 +100,211 @@ def load_calibrated_motion_limits() -> Tuple[List[float], List[float], Optional[
 
 
 JOINT_MAX_VELOCITIES, JOINT_MAX_ACCELS, CALIBRATION_PROFILE_PATH = load_calibrated_motion_limits()
+JOINT_MAX_JERKS: List[float] = [0.6, 0.5, 0.6, 1.0, 1.0, 1.0]
+
+
+def _plan_1d_scurve(dist: float, v_max: float, a_max: float, j_max: float) -> Tuple[float, float, float, float, float]:
+    """Plan symmetric 7-segment rest-to-rest S-curve for distance >= 0.
+
+    Returns (Tj, Ta, Tv, a_lim, j_lim) where total duration T = 4*Tj + 2*Ta + Tv.
+    """
+    if dist <= 1e-9:
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    # Check if cruise velocity v_max is reached
+    if v_max * j_max >= a_max * a_max:
+        # Acceleration reaches a_max
+        Tj = a_max / j_max
+        Ta = (v_max / a_max) - Tj
+        d_min_cruise = v_max * (2.0 * Tj + Ta)
+    else:
+        # Triangular accel (v_max reached before a_max)
+        Tj = math.sqrt(v_max / j_max)
+        Ta = 0.0
+        d_min_cruise = v_max * (2.0 * Tj)
+
+    if dist >= d_min_cruise:
+        Tv = (dist - d_min_cruise) / v_max
+        return (Tj, Ta, Tv, j_max * Tj, j_max)
+
+    # Cruise velocity not reached (Tv = 0); check if a_max is reached
+    Tv = 0.0
+    d_a_max = (2.0 * (a_max ** 3)) / (j_max ** 2)
+    if dist >= d_a_max:
+        Tj = a_max / j_max
+        # dist = a_max * (2*Tj + Ta) * (Tj + Ta) -> solve quadratic in Ta
+        # Ta^2 + 3*Tj*Ta + (2*Tj^2 - dist/a_max) = 0
+        disc = 9.0 * Tj * Tj - 4.0 * (2.0 * Tj * Tj - dist / a_max)
+        Ta = 0.5 * (-3.0 * Tj + math.sqrt(max(0.0, disc)))
+        return (Tj, Ta, 0.0, a_max, j_max)
+
+    # Neither v_max nor a_max reached: double-triangular jerk profile (Ta = Tv = 0, dist = 2 * j_max * Tj^3)
+    Tj = (dist / (2.0 * j_max)) ** (1.0 / 3.0)
+    return (Tj, 0.0, 0.0, j_max * Tj, j_max)
+
+
+def _eval_1d_scurve(t: float, Tj: float, Ta: float, Tv: float, j_lim: float, dist: float) -> Tuple[float, float, float]:
+    """Evaluate (pos, vel, acc) at time t for a symmetric 7-segment S-curve."""
+    T_ramp = 2.0 * Tj + Ta
+    T_total = 2.0 * T_ramp + Tv
+    if T_total <= 1e-9 or t <= 0.0:
+        return (0.0, 0.0, 0.0)
+    if t >= T_total:
+        return (dist, 0.0, 0.0)
+
+    a_lim = j_lim * Tj
+    v_cruise = a_lim * (Tj + Ta)
+
+    def _ramp_up(tau: float) -> Tuple[float, float, float]:
+        if tau <= Tj:
+            p = (j_lim / 6.0) * (tau ** 3)
+            v = 0.5 * j_lim * (tau ** 2)
+            a = j_lim * tau
+            return (p, v, a)
+        if tau <= Tj + Ta:
+            dt = tau - Tj
+            p1 = (j_lim / 6.0) * (Tj ** 3)
+            v1 = 0.5 * j_lim * (Tj ** 2)
+            p = p1 + v1 * dt + 0.5 * a_lim * (dt ** 2)
+            v = v1 + a_lim * dt
+            return (p, v, a_lim)
+        dt = tau - (Tj + Ta)
+        p2 = (j_lim / 6.0) * (Tj ** 3) + (0.5 * j_lim * (Tj ** 2)) * Ta + 0.5 * a_lim * (Ta ** 2)
+        v2 = 0.5 * j_lim * (Tj ** 2) + a_lim * Ta
+        p = p2 + v2 * dt + 0.5 * a_lim * (dt ** 2) - (j_lim / 6.0) * (dt ** 3)
+        v = v2 + a_lim * dt - 0.5 * j_lim * (dt ** 2)
+        a = a_lim - j_lim * dt
+        return (p, v, a)
+
+    p_ramp = 0.5 * v_cruise * T_ramp
+    if t <= T_ramp:
+        return _ramp_up(t)
+    if t <= T_ramp + Tv:
+        dt = t - T_ramp
+        return (p_ramp + v_cruise * dt, v_cruise, 0.0)
+    # Symmetric deceleration tail
+    tau_rem = T_total - t
+    p_rem, v_rem, a_rem = _ramp_up(tau_rem)
+    return (dist - p_rem, v_rem, -a_rem)
+
+
+def generate_blended_scurve_trajectory(
+    waypoints: Sequence[Sequence[float]],
+    speed_scale: float = 1.0,
+    blend_fraction: float = 0.35,
+    dt: float = 0.01,
+) -> Tuple[List[float], List[List[float]], List[List[float]], List[List[float]]]:
+    """Generate a C2-continuous, jerk-limited S-curve trajectory with waypoint blending.
+
+    Returns (timestamps, positions, velocities, accelerations) sampled at dt.
+    """
+    if len(waypoints) < 2:
+        raise ValueError('Need at least 2 waypoints')
+
+    s = max(0.05, float(speed_scale))
+    blend_frac = max(0.0, min(0.45, float(blend_fraction)))
+    q0 = np.asarray(waypoints[0], dtype=float)
+
+    segments = []
+    for k in range(len(waypoints) - 1):
+        qa = np.asarray(waypoints[k], dtype=float)
+        qb = np.asarray(waypoints[k + 1], dtype=float)
+        dq_vec = qb - qa
+        if float(np.max(np.abs(dq_vec))) < 1e-6:
+            continue
+        v_eff = min(
+            (vmax * s) / abs(float(d))
+            for d, vmax in zip(dq_vec, JOINT_MAX_VELOCITIES)
+            if abs(float(d)) > 1e-7
+        )
+        a_eff = min(
+            (amax * s) / abs(float(d))
+            for d, amax in zip(dq_vec, JOINT_MAX_ACCELS)
+            if abs(float(d)) > 1e-7
+        )
+        j_eff = min(
+            (jmax * s) / abs(float(d))
+            for d, jmax in zip(dq_vec, JOINT_MAX_JERKS)
+            if abs(float(d)) > 1e-7
+        )
+        Tj, Ta, Tv, _, j_lim = _plan_1d_scurve(1.0, v_eff, a_eff, j_eff)
+        T_ramp = 2.0 * Tj + Ta
+        T_total = 2.0 * T_ramp + Tv
+        segments.append({
+            'dq': dq_vec,
+            'Tj': Tj,
+            'Ta': Ta,
+            'Tv': Tv,
+            'j_lim': j_lim,
+            'T_ramp': T_ramp,
+            'T_total': T_total,
+            't_start': 0.0,
+        })
+
+    if not segments:
+        return ([0.0, dt], [q0.tolist(), q0.tolist()], [[0.0] * 6, [0.0] * 6], [[0.0] * 6, [0.0] * 6])
+
+    v_lims = np.asarray(JOINT_MAX_VELOCITIES, dtype=float) * s
+    a_lims = np.asarray(JOINT_MAX_ACCELS, dtype=float) * s
+
+    # Compute segment start times with overlap blending, clamping overlap if limits would be exceeded
+    for k in range(1, len(segments)):
+        prev = segments[k - 1]
+        cur = segments[k]
+        max_overlap = blend_frac * min(prev['T_ramp'], cur['T_ramp'])
+        overlap = max_overlap
+        while overlap > 1e-3:
+            t_cur_start = prev['t_start'] + prev['T_total'] - overlap
+            ok_limits = True
+            for step in range(1, 10):
+                t_sample = t_cur_start + (step / 10.0) * overlap
+                _, vp, ap = _eval_1d_scurve(
+                    t_sample - prev['t_start'], prev['Tj'], prev['Ta'], prev['Tv'], prev['j_lim'], 1.0
+                )
+                _, vc, ac = _eval_1d_scurve(
+                    t_sample - t_cur_start, cur['Tj'], cur['Ta'], cur['Tv'], cur['j_lim'], 1.0
+                )
+                v_sum = np.abs(prev['dq'] * vp + cur['dq'] * vc)
+                a_sum = np.abs(prev['dq'] * ap + cur['dq'] * ac)
+                if np.any(v_sum > v_lims * 1.01) or np.any(a_sum > a_lims * 1.01):
+                    ok_limits = False
+                    break
+            if ok_limits:
+                break
+            overlap *= 0.5
+        if overlap <= 1e-3:
+            overlap = 0.0
+        cur['t_start'] = prev['t_start'] + prev['T_total'] - overlap
+
+    T_end = max(seg['t_start'] + seg['T_total'] for seg in segments)
+    n_steps = max(2, int(math.ceil(T_end / dt)))
+    ts: List[float] = []
+    qs: List[List[float]] = []
+    dqs: List[List[float]] = []
+    ddqs: List[List[float]] = []
+
+    for i in range(n_steps + 1):
+        t = min(T_end, i * dt)
+        q_acc = q0.copy()
+        dq_acc = np.zeros(6, dtype=float)
+        ddq_acc = np.zeros(6, dtype=float)
+        for seg in segments:
+            tau = t - seg['t_start']
+            if tau <= 0.0:
+                continue
+            if tau >= seg['T_total']:
+                q_acc += seg['dq']
+                continue
+            p_s, v_s, a_s = _eval_1d_scurve(tau, seg['Tj'], seg['Ta'], seg['Tv'], seg['j_lim'], 1.0)
+            q_acc += seg['dq'] * p_s
+            dq_acc += seg['dq'] * v_s
+            ddq_acc += seg['dq'] * a_s
+        ts.append(t)
+        qs.append(q_acc.tolist())
+        dqs.append(dq_acc.tolist())
+        ddqs.append(ddq_acc.tolist())
+
+    return ts, qs, dqs, ddqs
 
 
 def compute_segment_duration(
@@ -108,7 +313,7 @@ def compute_segment_duration(
     speed_scale: float = 1.0,
     min_duration: float = 0.25,
 ) -> float:
-    """Compute realistic trapezoidal-profile segment time (s) across all 6 joints."""
+    """Compute realistic cubic-spline segment time (s) respecting peak vel & accel."""
     s = max(0.05, float(speed_scale))
     worst = min_duration
     for qs, qe, vmax, amax in zip(q_start, q_end, JOINT_MAX_VELOCITIES, JOINT_MAX_ACCELS):
@@ -117,14 +322,17 @@ def compute_segment_duration(
             continue
         v = vmax * s
         a = amax * s
-        t = (dq / v + v / a) if dq >= (v * v / a) else 2.0 * math.sqrt(dq / a)
+        # For a zero-endpoint-velocity cubic spline: v_peak = 1.5 * dq / T, a_peak = 6 * dq / T^2
+        t_vel = 1.55 * dq / v
+        t_acc = math.sqrt(6.0 * dq / a)
+        t = max(t_vel, t_acc)
         if t > worst:
             worst = t
     return worst
 
 POSES: Dict[str, List[float]] = {
     'home': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    'ready': [0.0, -0.45, 0.90, 0.0, 0.65, 0.0],
+    'ready': [0.0, -0.45, 0.90, 0.0, -0.65, 0.0],
     'inspect': [0.75, -0.35, 0.85, 0.40, 0.70, -0.40],
     'pre_pick': [-0.5586, -0.3542, 1.1781, 0.0, -1.6097, -0.5586],
     'pick': [-0.5586, -0.4138, 1.4686, 0.0, -1.2596, -0.5586],
@@ -337,6 +545,38 @@ def compute_jacobian(joints: Sequence[float], frame: str = 'world') -> np.ndarra
     return J
 
 
+def compute_jacobian_metrics(
+    joints: Sequence[float],
+    frame: str = 'world',
+    position_only: bool = False,
+) -> Tuple[float, float, float]:
+    """Return (sigma_min, sigma_max, condition_number) of the Jacobian at joints."""
+    J = compute_jacobian(joints, frame=frame)
+    if position_only:
+        J = J[:3, :]
+    sv = np.linalg.svd(J, compute_uv=False)
+    sigma_min = float(sv[-1])
+    sigma_max = float(sv[0])
+    cond_num = sigma_max / max(sigma_min, 1e-12)
+    return sigma_min, sigma_max, cond_num
+
+
+def _adaptive_damping(
+    J: np.ndarray,
+    lam_min: float = 0.005,
+    lam_max: float = 0.08,
+    sigma_thresh: float = 0.05,
+) -> Tuple[float, float]:
+    """Compute singular-value-aware DLS damping factor and current sigma_min."""
+    sv = np.linalg.svd(J, compute_uv=False)
+    sigma_min = float(sv[-1])
+    if sigma_min >= sigma_thresh:
+        return lam_min, sigma_min
+    ratio = sigma_min / max(sigma_thresh, 1e-9)
+    lam_sq = (lam_min * lam_min) + (lam_max * lam_max - lam_min * lam_min) * (1.0 - ratio * ratio)
+    return math.sqrt(max(lam_sq, 0.0)), sigma_min
+
+
 def clamp_joints(joints: Sequence[float]) -> np.ndarray:
     """Clamp 6-DOF joint vector to URDF joint limits."""
     q = np.asarray(joints, dtype=float).copy()
@@ -356,7 +596,6 @@ def _solve_dls_from_seed(
     tol_rot: float,
 ) -> Tuple[bool, np.ndarray, float, float]:
     q = clamp_joints(q_init)
-    damping = 0.03
 
     for _ in range(max_iters):
         fk = compute_fk_local(q, frame=frame)
@@ -371,7 +610,7 @@ def _solve_dls_from_seed(
                 return True, q, pos_err, rot_err
             J = compute_jacobian(q, frame=frame)[:3, :]
             err = e_pos
-            lam = damping
+            lam, _ = _adaptive_damping(J)
             JJt = J @ J.T + (lam * lam) * np.eye(3)
             dq = J.T @ np.linalg.solve(JJt, err)
         else:
@@ -381,7 +620,7 @@ def _solve_dls_from_seed(
                 return True, q, pos_err, rot_err
             J = compute_jacobian(q, frame=frame)
             err = np.concatenate([e_pos, 0.75 * e_rot])
-            lam = damping
+            lam, _ = _adaptive_damping(J)
             JJt = J @ J.T + (lam * lam) * np.eye(6)
             dq = J.T @ np.linalg.solve(JJt, err)
 
@@ -413,7 +652,7 @@ def compute_ik_local(
     tol_rot: float = 1e-3,
     fast_jog: bool = False,
 ) -> Tuple[bool, np.ndarray, float, float]:
-    """Multi-start Damped Least Squares IK solver respecting joint limits."""
+    """Multi-start Adaptive Damped Least Squares IK solver respecting joint limits."""
     p_target = np.asarray(target_xyz, dtype=float)
     R_target = None if (position_only or target_rpy is None) else rpy_to_matrix(*target_rpy)
 
@@ -438,9 +677,9 @@ def compute_ik_local(
         POSES['inspect'],
         POSES['pick'],
         POSES['place'],
-        [0.0, 0.4, 0.9, 0.0, 0.5, 0.0],
-        [1.57, -0.4, 0.9, 0.0, 0.6, 0.0],
-        [-1.57, -0.4, 0.9, 0.0, 0.6, 0.0],
+        [0.0, 0.4, 0.9, 0.0, -0.5, 0.0],
+        [1.57, -0.4, 0.9, 0.0, -0.6, 0.0],
+        [-1.57, -0.4, 0.9, 0.0, -0.6, 0.0],
     ])
 
     best_q = clamp_joints(seeds[0])
@@ -452,16 +691,63 @@ def compute_ik_local(
         ok, q_sol, pos_err, rot_err = _solve_dls_from_seed(
             p_target, R_target, seed, frame, position_only, max_iters, tol_pos, tol_rot
         )
-        cost = pos_err + 0.1 * rot_err
-        if ok:
+        # Mildly prefer well-conditioned solutions away from wrist/elbow singularities
+        _, _, cond_num = compute_jacobian_metrics(q_sol, frame=frame, position_only=position_only)
+        sing_penalty = 1e-4 * max(0.0, cond_num - 50.0)
+        cost = pos_err + 0.1 * rot_err + min(sing_penalty, 0.05)
+        if ok and cond_num < 100.0:
             return True, q_sol, pos_err, rot_err
-        if cost < best_cost:
+        if ok and best_cost > 0.1:
+            best_cost = cost
+            best_q = q_sol
+            best_pos_err = pos_err
+            best_rot_err = rot_err
+        elif cost < best_cost:
             best_cost = cost
             best_q = q_sol
             best_pos_err = pos_err
             best_rot_err = rot_err
 
-    return False, best_q, best_pos_err, best_rot_err
+    ok_final = (best_pos_err < tol_pos * 5.0) and (position_only or best_rot_err < tol_rot * 5.0)
+    return ok_final, best_q, best_pos_err, best_rot_err
+
+
+def compute_ik_with_metrics(
+    target_xyz: Sequence[float],
+    target_rpy: Optional[Sequence[float]] = None,
+    seed_joints: Optional[Sequence[float]] = None,
+    frame: str = 'world',
+    position_only: bool = False,
+    max_iters: int = 250,
+    tol_pos: float = 1e-4,
+    tol_rot: float = 1e-3,
+    fast_jog: bool = False,
+) -> Dict[str, object]:
+    """Solve IK with Adaptive DLS and return solution + Jacobian conditioning metrics."""
+    ok, q_sol, pos_err, rot_err = compute_ik_local(
+        target_xyz=target_xyz,
+        target_rpy=target_rpy,
+        seed_joints=seed_joints,
+        frame=frame,
+        position_only=position_only,
+        max_iters=max_iters,
+        tol_pos=tol_pos,
+        tol_rot=tol_rot,
+        fast_jog=fast_jog,
+    )
+    sigma_min, sigma_max, cond_num = compute_jacobian_metrics(
+        q_sol, frame=frame, position_only=position_only
+    )
+    return {
+        'ok': ok,
+        'joints': q_sol,
+        'pos_err': pos_err,
+        'rot_err': rot_err,
+        'sigma_min': sigma_min,
+        'sigma_max': sigma_max,
+        'condition_number': cond_num,
+        'near_singularity': (cond_num > 50.0) or (sigma_min < 0.02),
+    }
 
 
 def duration_from_seconds(seconds: float) -> Duration:
@@ -706,20 +992,33 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print('MoveIt /compute_ik service unavailable; using local DLS solver.')
 
             if solved_joints is None:
-                ok, q_sol, pos_err, rot_err = compute_ik_local(
+                res_ik = compute_ik_with_metrics(
                     target_xyz,
                     target_rpy=None if pos_only else target_rpy,
                     frame=args.frame,
                     position_only=pos_only,
                 )
-                solved_joints = [float(v) for v in q_sol]
+                ok = bool(res_ik['ok'])
+                pos_err = float(res_ik['pos_err'])
+                rot_err = float(res_ik['rot_err'])
+                solved_joints = [float(v) for v in res_ik['joints']]
                 status = 'CONVERGED' if ok else 'BEST_EFFORT (unreachable or tolerance exceeded)'
-                print(f'Local DLS IK ({args.frame}, position_only={pos_only}) {status}:')
+                print(f'Local Adaptive DLS IK ({args.frame}, position_only={pos_only}) {status}:')
                 print('  joints (rad):', [round(v, 5) for v in solved_joints])
                 print('  joints (deg):', [round(math.degrees(v), 2) for v in solved_joints])
-                print(f'  pos_err={pos_err * 1000.0:.3f} mm, rot_err={math.degrees(rot_err):.3f} deg')
+                print(
+                    f"  pos_err={pos_err * 1000.0:.3f} mm, rot_err={math.degrees(rot_err):.3f} deg, "
+                    f"sigma_min={float(res_ik['sigma_min']):.5f}, kappa={float(res_ik['condition_number']):.1f}"
+                )
+                if res_ik['near_singularity']:
+                    print('  WARNING: Solved pose is near a kinematic singularity (kappa > 50 or sigma_min < 0.02)!')
                 if not ok:
                     exit_code = 1
+            else:
+                s_min, _, cond = compute_jacobian_metrics(solved_joints, frame=args.frame, position_only=pos_only)
+                print(f'  Jacobian: sigma_min={s_min:.5f}, kappa={cond:.1f}')
+                if cond > 50.0 or s_min < 0.02:
+                    print('  WARNING: Solved pose is near a kinematic singularity (kappa > 50 or sigma_min < 0.02)!')
 
             fk_verify = compute_fk_local(solved_joints, frame=args.frame)
             print(_format_pose(f'FK Verification ({args.frame} -> ee_link)', fk_verify['xyz'], fk_verify['rpy'], fk_verify['quat']))

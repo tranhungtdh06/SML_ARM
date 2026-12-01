@@ -52,6 +52,8 @@ void SerialTransport::reset_parser()
   rx_state_ = RxState::WAIT_MAGIC_0;
   rx_idx_ = 0;
   rx_expected_ = 0;
+  chunk_pos_ = 0;
+  chunk_len_ = 0;
 }
 
 bool SerialTransport::is_open() const
@@ -168,35 +170,37 @@ int SerialTransport::read_frame(
     return -1;
   }
 
-  struct pollfd pfd {fd_, POLLIN, 0};
-  const int pr = ::poll(&pfd, 1, timeout_ms);
-  if (pr < 0) {
-    if (errno == EINTR) {
+  if (chunk_pos_ >= chunk_len_) {
+    struct pollfd pfd {fd_, POLLIN, 0};
+    const int pr = ::poll(&pfd, 1, timeout_ms);
+    if (pr < 0) {
+      if (errno == EINTR) {
+        return 0;
+      }
+      err_out = "Serial poll failed: " + std::string(std::strerror(errno));
+      return -1;
+    }
+    if (pr == 0) {
       return 0;
     }
-    err_out = "Serial poll failed: " + std::string(std::strerror(errno));
-    return -1;
-  }
-  if (pr == 0) {
-    return 0;
-  }
 
-  uint8_t chunk[256];
-  const ssize_t n = ::read(fd_, chunk, sizeof(chunk));
-  if (n < 0) {
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+    const ssize_t n = ::read(fd_, chunk_buf_, sizeof(chunk_buf_));
+    if (n < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return 0;
+      }
+      err_out = "Serial read failed: " + std::string(std::strerror(errno));
+      return -1;
+    }
+    if (n == 0) {
       return 0;
     }
-    err_out = "Serial read failed: " + std::string(std::strerror(errno));
-    return -1;
-  }
-  if (n == 0) {
-    return 0;
+    chunk_pos_ = 0;
+    chunk_len_ = static_cast<size_t>(n);
   }
 
-  int got_valid = 0;
-  for (ssize_t i = 0; i < n; ++i) {
-    const uint8_t b = chunk[i];
+  while (chunk_pos_ < chunk_len_) {
+    const uint8_t b = chunk_buf_[chunk_pos_++];
     switch (rx_state_) {
       case RxState::WAIT_MAGIC_0:
         if (b == SML_PROTOCOL_MAGIC_0) {
@@ -235,20 +239,24 @@ int SerialTransport::read_frame(
       case RxState::READ_PAYLOAD:
         rx_buf_[rx_idx_++] = b;
         if (rx_idx_ >= rx_expected_) {
-          if (sml_protocol_verify_crc(rx_buf_, rx_expected_) != 0) {
-            std::memcpy(out_buf, rx_buf_, rx_expected_);
-            msg_type_out = rx_buf_[3];
-            frame_len_out = rx_expected_;
-            got_valid = 1;
-          } else {
-            ++crc_error_count;
+          const bool crc_ok = sml_protocol_verify_crc(rx_buf_, rx_expected_) != 0;
+          const size_t flen = rx_expected_;
+          const uint8_t mtype = rx_buf_[3];
+          rx_state_ = RxState::WAIT_MAGIC_0;
+          rx_idx_ = 0;
+          rx_expected_ = 0;
+          if (crc_ok) {
+            std::memcpy(out_buf, rx_buf_, flen);
+            msg_type_out = mtype;
+            frame_len_out = flen;
+            return 1;
           }
-          reset_parser();
+          ++crc_error_count;
         }
         break;
     }
   }
-  return got_valid;
+  return 0;
 }
 
 }  // namespace sml_arm_hardware

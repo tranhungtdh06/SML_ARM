@@ -98,7 +98,7 @@ ros2 run sml_arm_control arm_control_gui.py
 1. Flash `firmware/mcu_controller` to the ESP32-S3 (`pio run -t upload`), then home/zero the arm manually (e.g. via `firmware/mcu_controller/tools/sml_arm_gui` or serial `ZERO 1..6` at `921600` baud).
 2. Launch ROS 2 connected to the real arm:
    ```bash
-   ros2 launch sml_arm_bringup sml_arm_real.launch.py serial_port:=/dev/ttyUSB0
+   ros2 launch sml_arm_bringup sml_arm_real.launch.py serial_port:=/dev/ttyACM0
    # If the arm is already parked at home [0,0,0,0,0,0] and unhomed:
    # ros2 launch sml_arm_bringup sml_arm_real.launch.py serial_port:=/dev/ttyUSB0 auto_zero:=true
    ```

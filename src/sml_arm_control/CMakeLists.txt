@@ -14,9 +14,11 @@ install(
 
 install(
   PROGRAMS
+    scripts/analyze_trajectory.py
     scripts/arm_commander.py
     scripts/arm_kinematics.py
     scripts/arm_control_gui.py
+    scripts/draw_rectangle_demo.py
     scripts/pick_and_place_demo.py
     scripts/sync_calibration.py
   DESTINATION lib/${PROJECT_NAME}

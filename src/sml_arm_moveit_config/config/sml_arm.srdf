@@ -35,7 +35,7 @@
     <joint name="dof_joint2" value="-0.45"/>
     <joint name="dof_joint3" value="0.9"/>
     <joint name="dof_joint4" value="0.0"/>
-    <joint name="dof_joint5" value="0.65"/>
+    <joint name="dof_joint5" value="-0.65"/>
     <joint name="dof_joint6" value="0.0"/>
   </group_state>
   <group_state name="inspect" group="arm">

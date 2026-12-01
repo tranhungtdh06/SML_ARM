@@ -52,6 +52,9 @@ private:
   uint8_t rx_buf_[256] = {};
   size_t rx_idx_ = 0;
   size_t rx_expected_ = 0;
+  uint8_t chunk_buf_[512] = {};
+  size_t chunk_pos_ = 0;
+  size_t chunk_len_ = 0;
 
   void reset_parser();
 };

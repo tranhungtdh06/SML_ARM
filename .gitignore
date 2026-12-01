@@ -2,6 +2,7 @@
 /build/
 /install/
 /log/
+/benchmark_results/
 .colcon/
 colcon_build.log
 compile_commands.json

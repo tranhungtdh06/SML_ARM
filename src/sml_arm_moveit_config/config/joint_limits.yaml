@@ -5,34 +5,46 @@ joint_limits:
   # Calibrated from firmware/mcu_controller/tools/sml_arm_gui/calibration_profile.json
   dof_joint1:
     has_velocity_limits: true
-    max_velocity: 0.5236     # 30.00 deg/s
+    max_velocity: 0.4363     # 25.00 deg/s
     has_acceleration_limits: true
     max_acceleration: 0.3098 # 17.75 deg/s^2
+    has_jerk_limits: true
+    max_jerk: 1.2            # rad/s^3 (S-curve jerk limit for 100:1 stepper)
   dof_joint2:
     has_velocity_limits: true
-    max_velocity: 0.5236     # 30.00 deg/s
+    max_velocity: 0.3491     # 20.00 deg/s
     has_acceleration_limits: true
-    max_acceleration: 0.3098 # 17.75 deg/s^2
+    max_acceleration: 0.2618 # 15.00 deg/s^2
+    has_jerk_limits: true
+    max_jerk: 1.0            # rad/s^3 (S-curve jerk limit for 80:1 shoulder)
   dof_joint3:
     has_velocity_limits: true
-    max_velocity: 0.5236     # 30.00 deg/s
+    max_velocity: 0.4363     # 25.00 deg/s
     has_acceleration_limits: true
     max_acceleration: 0.3098 # 17.75 deg/s^2
+    has_jerk_limits: true
+    max_jerk: 1.2            # rad/s^3 (S-curve jerk limit for 100:1 elbow)
   dof_joint4:
     has_velocity_limits: true
-    max_velocity: 0.5236     # 30.00 deg/s
+    max_velocity: 0.6981     # 40.00 deg/s
     has_acceleration_limits: true
-    max_acceleration: 0.3098 # 17.75 deg/s^2
+    max_acceleration: 0.5236 # 30.00 deg/s^2
+    has_jerk_limits: true
+    max_jerk: 2.0            # rad/s^3 (S-curve jerk limit for 50:1 wrist)
   dof_joint5:
     has_velocity_limits: true
-    max_velocity: 0.5236     # 30.00 deg/s
+    max_velocity: 0.6981     # 40.00 deg/s
     has_acceleration_limits: true
-    max_acceleration: 0.3098 # 17.75 deg/s^2
+    max_acceleration: 0.5236 # 30.00 deg/s^2
+    has_jerk_limits: true
+    max_jerk: 2.0            # rad/s^3 (S-curve jerk limit for 50:1 wrist)
   dof_joint6:
     has_velocity_limits: true
-    max_velocity: 0.5236     # 30.00 deg/s
+    max_velocity: 0.6981     # 40.00 deg/s
     has_acceleration_limits: true
-    max_acceleration: 0.3098 # 17.75 deg/s^2
+    max_acceleration: 0.5236 # 30.00 deg/s^2
+    has_jerk_limits: true
+    max_jerk: 2.0            # rad/s^3 (S-curve jerk limit for 50:1 wrist)
   gripper_left_finger_joint:
     has_velocity_limits: true
     max_velocity: 0.5
