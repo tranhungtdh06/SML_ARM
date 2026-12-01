@@ -95,6 +95,7 @@ private:
   std::array<hardware_interface::StateInterface::SharedPtr, SML_ARM_DOF> arm_pos_state_h_{};
   std::array<hardware_interface::StateInterface::SharedPtr, SML_ARM_DOF> arm_vel_state_h_{};
   std::array<hardware_interface::CommandInterface::SharedPtr, SML_ARM_DOF> arm_pos_cmd_h_{};
+  std::array<hardware_interface::CommandInterface::SharedPtr, SML_ARM_DOF> arm_vel_cmd_h_{};
   std::array<hardware_interface::StateInterface::SharedPtr, SML_GRIPPER_JOINTS> grip_pos_state_h_{};
   std::array<hardware_interface::StateInterface::SharedPtr, SML_GRIPPER_JOINTS> grip_vel_state_h_{};
   std::array<hardware_interface::CommandInterface::SharedPtr, SML_GRIPPER_JOINTS> grip_pos_cmd_h_{};

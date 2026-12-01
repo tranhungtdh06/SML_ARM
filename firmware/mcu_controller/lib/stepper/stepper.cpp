@@ -23,6 +23,7 @@ static uint32_t s_streamAccel[STEPPER_MAX_MOTORS] = {};
 static int32_t s_lastStreamTarget[STEPPER_MAX_MOTORS] = {};
 static bool s_hasStreamTarget[STEPPER_MAX_MOTORS] = {};
 static uint32_t s_lastStreamSpeedHz[STEPPER_MAX_MOTORS] = {};
+static uint32_t s_lastCruiseSpeedHz[STEPPER_MAX_MOTORS] = {};
 static uint8_t s_stepPins[STEPPER_MAX_MOTORS] = {};
 static uint8_t s_dirPins[STEPPER_MAX_MOTORS] = {};
 static bool s_initialized = false;
@@ -88,6 +89,7 @@ StepperResult Stepper_Attach(uint8_t jointId, const StepperPins *pins)
     s_positionValid[index] = false;
     s_hasStreamTarget[index] = false;
     s_lastStreamSpeedHz[index] = 0U;
+    s_lastCruiseSpeedHz[index] = 0U;
     return STEPPER_OK;
 }
 
@@ -199,6 +201,7 @@ StepperResult Stepper_SetZero(uint8_t jointId)
     s_positionValid[jointId - 1U] = true;
     s_hasStreamTarget[jointId - 1U] = false;
     s_lastStreamSpeedHz[jointId - 1U] = 0U;
+    s_lastCruiseSpeedHz[jointId - 1U] = 0U;
     return STEPPER_OK;
 }
 
@@ -214,6 +217,7 @@ StepperResult Stepper_InvalidatePosition(uint8_t jointId)
     s_positionValid[jointId - 1U] = false;
     s_hasStreamTarget[jointId - 1U] = false;
     s_lastStreamSpeedHz[jointId - 1U] = 0U;
+    s_lastCruiseSpeedHz[jointId - 1U] = 0U;
     return STEPPER_OK;
 }
 
@@ -287,6 +291,7 @@ StepperResult Stepper_Stop(uint8_t jointId, bool hardStop)
 
     s_hasStreamTarget[jointId - 1U] = false;
     s_lastStreamSpeedHz[jointId - 1U] = 0U;
+    s_lastCruiseSpeedHz[jointId - 1U] = 0U;
     return STEPPER_OK;
 }
 
@@ -354,7 +359,9 @@ StepperResult Stepper_ConfigureStreaming(uint8_t jointId, bool enable, float acc
         if (accelSteps < 1U)
             accelSteps = 1U;
 
-        motor->setLinearAcceleration(cfg->linearAccelerationSteps);
+        // ROS 2 / MoveIt trajectories already shape jerk; disable firmware linear accel
+        // during streaming to avoid double-filtering lag, while keeping it for CLI moves.
+        motor->setLinearAcceleration(0U);
         if (motor->setAcceleration((int32_t)accelSteps) != 0)
             return STEPPER_ERR_DRIVER;
         if (motor->setSpeedInHz(cfg->speedHz) != 0)
@@ -362,6 +369,7 @@ StepperResult Stepper_ConfigureStreaming(uint8_t jointId, bool enable, float acc
         motor->applySpeedAcceleration();
         s_streamAccel[index] = accelSteps;
         s_lastStreamSpeedHz[index] = cfg->speedHz;
+        s_lastCruiseSpeedHz[index] = 0U;
         s_hasStreamTarget[index] = false;
         s_streamMode[index] = true;
     }
@@ -376,6 +384,7 @@ StepperResult Stepper_ConfigureStreaming(uint8_t jointId, bool enable, float acc
         s_streamAccel[index] = 0U;
         s_hasStreamTarget[index] = false;
         s_lastStreamSpeedHz[index] = 0U;
+        s_lastCruiseSpeedHz[index] = 0U;
         s_streamMode[index] = false;
     }
     return STEPPER_OK;
@@ -385,7 +394,6 @@ StepperResult Stepper_StreamTrack(uint8_t jointId, int32_t targetSteps, float ff
                                   int32_t minSteps, int32_t maxSteps, uint32_t maxSpeedHz,
                                   float kp, bool *limitHit)
 {
-    (void)ffVelStepsPerSec;
     (void)kp;
 
     if (limitHit != nullptr)
@@ -425,29 +433,95 @@ StepperResult Stepper_StreamTrack(uint8_t jointId, int32_t targetSteps, float ff
     }
 
     FastAccelStepper *motor = s_motors[index];
-    if (maxSpeedHz != s_lastStreamSpeedHz[index])
-    {
-        if (motor->setSpeedInHz(maxSpeedHz) != 0)
-            return STEPPER_ERR_OUT_OF_RANGE;
-        s_lastStreamSpeedHz[index] = maxSpeedHz;
-    }
-
     const int32_t curSteps = motor->getCurrentPosition();
-    if (curSteps == clampedTarget && !motor->isRunning())
+    const float absFfVel = fabsf(ffVelStepsPerSec);
+    const float minCruiseHz = 15.0f;
+
+    uint32_t cmdHz = maxSpeedHz;
+    int32_t moveTarget = clampedTarget;
+
+    if (absFfVel >= minCruiseHz)
     {
-        s_lastStreamTarget[index] = clampedTarget;
-        s_hasStreamTarget[index] = true;
+        // Cruise at the coordinated ROS 2 trajectory velocity with a bounded phase-lock
+        // trim (+/-25%) to prevent accumulated multi-joint lag without oscillating at rest.
+        const int32_t err = clampedTarget - curSteps;
+        const float dirErr = (ffVelStepsPerSec > 0.0f) ? (float)err : -(float)err;
+        const float maxTrim = 0.25f * absFfVel;
+        float trim = 3.0f * dirErr;
+        if (trim > maxTrim)
+            trim = maxTrim;
+        else if (trim < -maxTrim)
+            trim = -maxTrim;
+
+        float desiredHz = absFfVel + trim;
+        if (desiredHz < 1.0f)
+            desiredHz = 1.0f;
+        else if (desiredHz > (float)maxSpeedHz)
+            desiredHz = (float)maxSpeedHz;
+
+        long rounded = lroundf(desiredHz);
+        if (rounded < 1L)
+            rounded = 1L;
+        cmdHz = ((uint32_t)rounded > maxSpeedHz) ? maxSpeedHz : (uint32_t)rounded;
+        s_lastCruiseSpeedHz[index] = cmdHz;
+
+        // Add braking-distance lookahead so FastAccelStepper does not decelerate on every 10 ms setpoint.
+        const uint32_t accelEff = (s_streamAccel[index] > 0U)
+                                      ? s_streamAccel[index]
+                                      : s_motion[index].accelerationSteps;
+        const float stopDist = ((float)cmdHz * (float)cmdHz) /
+                               (2.0f * (float)(accelEff > 0U ? accelEff : 1U));
+        const int32_t lookahead = (int32_t)ceilf(stopDist) + 16;
+
+        if (ffVelStepsPerSec > 0.0f && clampedTarget >= curSteps)
+        {
+            int64_t ahead = (int64_t)clampedTarget + (int64_t)lookahead;
+            moveTarget = (ahead > (int64_t)maxSteps) ? maxSteps : (int32_t)ahead;
+        }
+        else if (ffVelStepsPerSec < 0.0f && clampedTarget <= curSteps)
+        {
+            int64_t ahead = (int64_t)clampedTarget - (int64_t)lookahead;
+            moveTarget = (ahead < (int64_t)minSteps) ? minSteps : (int32_t)ahead;
+        }
+    }
+    else
+    {
+        if (curSteps == clampedTarget && !motor->isRunning())
+        {
+            s_lastCruiseSpeedHz[index] = 0U;
+            s_lastStreamTarget[index] = clampedTarget;
+            s_hasStreamTarget[index] = true;
+            return STEPPER_OK;
+        }
+        if (s_hasStreamTarget[index] && s_lastStreamTarget[index] == clampedTarget && motor->isRunning())
+            return STEPPER_OK;
+
+        const uint32_t settleFloor = (maxSpeedHz < 15U) ? maxSpeedHz : 15U;
+        cmdHz = (s_lastCruiseSpeedHz[index] > 0U) ? s_lastCruiseSpeedHz[index] : maxSpeedHz;
+        if (cmdHz < settleFloor)
+            cmdHz = settleFloor;
+        if (cmdHz > maxSpeedHz)
+            cmdHz = maxSpeedHz;
+    }
+
+    const bool speedChanged = (cmdHz != s_lastStreamSpeedHz[index]);
+    if (speedChanged)
+    {
+        if (motor->setSpeedInHz(cmdHz) != 0)
+            return STEPPER_ERR_OUT_OF_RANGE;
+        s_lastStreamSpeedHz[index] = cmdHz;
+    }
+
+    if (!speedChanged && s_hasStreamTarget[index] &&
+        s_lastStreamTarget[index] == moveTarget && motor->isRunning())
+    {
         return STEPPER_OK;
     }
 
-    // Avoid disturbing the active deceleration/acceleration ramp when the target has not changed.
-    if (s_hasStreamTarget[index] && s_lastStreamTarget[index] == clampedTarget && motor->isRunning())
-        return STEPPER_OK;
-
-    const auto rc = motor->moveTo(clampedTarget);
+    const auto rc = motor->moveTo(moveTarget);
     if (rc == MOVE_OK)
     {
-        s_lastStreamTarget[index] = clampedTarget;
+        s_lastStreamTarget[index] = moveTarget;
         s_hasStreamTarget[index] = true;
         return STEPPER_OK;
     }
