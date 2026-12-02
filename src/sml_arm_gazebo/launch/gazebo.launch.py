@@ -5,6 +5,7 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
@@ -17,9 +18,9 @@ def generate_launch_description():
     pkg_gazebo = get_package_share_directory('sml_arm_gazebo')
     pkg_ros_gz_sim = get_package_share_directory('ros_gz_sim')
 
-    default_world = os.path.join(pkg_gazebo, 'worlds', 'empty_arm_world.sdf')
+    default_world = os.path.join(pkg_gazebo, 'worlds', 'empty_arm_world.sdf').replace('\\', '/')
     xacro_file = os.path.join(pkg_description, 'urdf', 'sml_arm.urdf.xacro')
-    controllers_yaml = os.path.join(pkg_control, 'config', 'sml_arm_controllers.yaml')
+    controllers_yaml = os.path.join(pkg_control, 'config', 'sml_arm_controllers.yaml').replace('\\', '/')
     bridge_config = os.path.join(pkg_gazebo, 'config', 'gz_bridge.yaml')
 
     world = LaunchConfiguration('world')
@@ -51,15 +52,19 @@ def generate_launch_description():
         parameters=[robot_description],
     )
 
-    gz_args = PythonExpression([
-        "'-r -s -v 1 ' + '",
-        world,
-        "' if '",
-        headless,
-        "' == 'true' else '-r -v 1 ' + '",
-        world,
-        "'",
-    ])
+    if os.name == 'nt':
+        # Windows requires running Gazebo server (-s) and GUI (-g) as separate processes.
+        gz_args = PythonExpression(["'-r -s -v 1 ' + '", world, "'.replace('\\\\', '/')"])
+    else:
+        gz_args = PythonExpression([
+            "'-r -s -v 1 ' + '",
+            world,
+            "' if '",
+            headless,
+            "' == 'true' else '-r -v 1 ' + '",
+            world,
+            "'",
+        ])
 
     gz_sim = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -67,6 +72,14 @@ def generate_launch_description():
         ),
         launch_arguments={'gz_args': gz_args}.items(),
     )
+
+    gz_gui_win = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(pkg_ros_gz_sim, 'launch', 'gz_sim.launch.py')
+        ),
+        launch_arguments={'gz_args': '-g -v 1'}.items(),
+        condition=UnlessCondition(headless),
+    ) if os.name == 'nt' else None
 
     gz_bridge = Node(
         package='ros_gz_bridge',
@@ -90,7 +103,7 @@ def generate_launch_description():
         ],
     )
 
-    return LaunchDescription([
+    actions = [
         DeclareLaunchArgument(
             'world',
             default_value=default_world,
@@ -113,4 +126,7 @@ def generate_launch_description():
         gz_sim,
         gz_bridge,
         gz_spawn_entity,
-    ])
+    ]
+    if gz_gui_win is not None:
+        actions.append(gz_gui_win)
+    return LaunchDescription(actions)

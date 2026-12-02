@@ -19,6 +19,9 @@ add_library(sml_arm_hardware SHARED
   src/sml_arm_hardware.cpp
 )
 target_compile_features(sml_arm_hardware PUBLIC cxx_std_17)
+if(WIN32)
+  target_link_libraries(sml_arm_hardware winmm)
+endif()
 target_include_directories(sml_arm_hardware PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>

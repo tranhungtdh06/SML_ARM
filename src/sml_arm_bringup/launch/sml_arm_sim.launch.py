@@ -5,7 +5,7 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler
-from launch.conditions import IfCondition
+from launch.conditions import IfCondition, UnlessCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PythonExpression
@@ -20,10 +20,10 @@ def generate_launch_description():
     pkg_moveit = get_package_share_directory('sml_arm_moveit_config')
     pkg_ros_gz_sim = get_package_share_directory('ros_gz_sim')
 
-    default_world = os.path.join(pkg_gazebo, 'worlds', 'empty_arm_world.sdf')
+    default_world = os.path.join(pkg_gazebo, 'worlds', 'empty_arm_world.sdf').replace('\\', '/')
     xacro_file = os.path.join(pkg_description, 'urdf', 'sml_arm.urdf.xacro')
     rviz_config = os.path.join(pkg_description, 'rviz', 'sml_arm.rviz')
-    controllers_yaml = os.path.join(pkg_control, 'config', 'sml_arm_controllers.yaml')
+    controllers_yaml = os.path.join(pkg_control, 'config', 'sml_arm_controllers.yaml').replace('\\', '/')
     bridge_config = os.path.join(pkg_gazebo, 'config', 'gz_bridge.yaml')
 
     use_rviz = LaunchConfiguration('use_rviz')
@@ -55,15 +55,19 @@ def generate_launch_description():
         parameters=[robot_description],
     )
 
-    gz_args = PythonExpression([
-        "'-r -s -v 1 ' + '",
-        world,
-        "' if '",
-        headless,
-        "' == 'true' else '-r -v 1 ' + '",
-        world,
-        "'",
-    ])
+    if os.name == 'nt':
+        # Windows requires running Gazebo server (-s) and GUI (-g) as separate processes.
+        gz_args = PythonExpression(["'-r -s -v 1 ' + '", world, "'.replace('\\\\', '/')"])
+    else:
+        gz_args = PythonExpression([
+            "'-r -s -v 1 ' + '",
+            world,
+            "' if '",
+            headless,
+            "' == 'true' else '-r -v 1 ' + '",
+            world,
+            "'",
+        ])
 
     gz_sim = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -71,6 +75,14 @@ def generate_launch_description():
         ),
         launch_arguments={'gz_args': gz_args}.items(),
     )
+
+    gz_gui_win = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(pkg_ros_gz_sim, 'launch', 'gz_sim.launch.py')
+        ),
+        launch_arguments={'gz_args': '-g -v 1'}.items(),
+        condition=UnlessCondition(headless),
+    ) if os.name == 'nt' else None
 
     gz_bridge = Node(
         package='ros_gz_bridge',
@@ -124,14 +136,24 @@ def generate_launch_description():
         output='screen',
     )
 
-    spawn_controllers_on_entity_spawn = RegisterEventHandler(
+    spawn_jsb_on_entity_spawn = RegisterEventHandler(
         event_handler=OnProcessExit(
             target_action=gz_spawn_entity,
-            on_exit=[
-                joint_state_broadcaster_spawner,
-                arm_trajectory_controller_spawner,
-                gripper_controller_spawner,
-            ],
+            on_exit=[joint_state_broadcaster_spawner],
+        )
+    )
+
+    spawn_arm_after_jsb = RegisterEventHandler(
+        event_handler=OnProcessExit(
+            target_action=joint_state_broadcaster_spawner,
+            on_exit=[arm_trajectory_controller_spawner],
+        )
+    )
+
+    spawn_gripper_after_arm = RegisterEventHandler(
+        event_handler=OnProcessExit(
+            target_action=arm_trajectory_controller_spawner,
+            on_exit=[gripper_controller_spawner],
         )
     )
 
@@ -162,7 +184,7 @@ def generate_launch_description():
         output='screen',
     )
 
-    return LaunchDescription([
+    actions = [
         DeclareLaunchArgument(
             'use_rviz',
             default_value='true',
@@ -197,8 +219,13 @@ def generate_launch_description():
         gz_sim,
         gz_bridge,
         gz_spawn_entity,
-        spawn_controllers_on_entity_spawn,
+        spawn_jsb_on_entity_spawn,
+        spawn_arm_after_jsb,
+        spawn_gripper_after_arm,
         rviz2,
         move_group,
         control_gui,
-    ])
+    ]
+    if gz_gui_win is not None:
+        actions.append(gz_gui_win)
+    return LaunchDescription(actions)

@@ -9,6 +9,7 @@
 #include "stepper.h"
 #include "board_pins.h"
 #include "robot_config.h"
+#include "esp_timer.h"
 
 static bool s_initialized = false;
 static uint8_t s_initFailedJoint = 0U;
@@ -348,6 +349,11 @@ RobotResult Robot_StreamTargetsRad(const float posRad[ROBOT_MAX_JOINTS],
     if (posRad == nullptr || velRadS == nullptr)
         return ROBOT_ERR_INVALID_PARAM;
 
+    StepperStreamCommand cmd = {};
+    cmd.rxTimeUs = esp_timer_get_time();
+    static uint32_t s_streamSeq = 0U;
+    cmd.seq = ++s_streamSeq;
+
     RobotResult firstError = ROBOT_OK;
     for (uint8_t i = 0U; i < ROBOT_MAX_JOINTS; ++i)
     {
@@ -359,13 +365,34 @@ RobotResult Robot_StreamTargetsRad(const float posRad[ROBOT_MAX_JOINTS],
             (void)Joint_Stop(id, false);
             continue;
         }
-        bool limitHit = false;
+        int32_t targetSteps = 0;
+        float ffVelSteps = 0.0f;
         RobotResult res = Robot_FromJointResult(
-            Joint_StreamTargetRad(id, posRad[i], velRadS[i], ROS_TRACKING_KP, &limitHit));
-        if (limitHit && anyLimitHit != nullptr)
-            *anyLimitHit = true;
-        if (res != ROBOT_OK && firstError == ROBOT_OK)
+            Joint_ConvertStreamTargetRad(id, posRad[i], velRadS[i], &targetSteps, &ffVelSteps));
+        if (res == ROBOT_OK)
+        {
+            cmd.targetSteps[i] = targetSteps;
+            cmd.ffVelStepsPerSec[i] = ffVelSteps;
+            cmd.kp[i] = ROS_TRACKING_KP;
+            cmd.enableMask |= (1U << i);
+        }
+        else if (firstError == ROBOT_OK)
+        {
             firstError = res;
+        }
+    }
+
+    if (cmd.enableMask != 0U)
+    {
+        (void)Stepper_SubmitStreamCommand(&cmd);
+    }
+
+    StepperStateSnapshot snap = {};
+    Stepper_GetStateSnapshot(&snap);
+    for (uint8_t i = 0U; i < ROBOT_MAX_JOINTS; ++i)
+    {
+        if (snap.limitHit[i] && anyLimitHit != nullptr)
+            *anyLimitHit = true;
     }
     return firstError;
 }
@@ -379,6 +406,9 @@ RobotResult Robot_GetAllStateRad(float posRad[ROBOT_MAX_JOINTS],
         return ROBOT_ERR_NOT_INITIALIZED;
     if (posRad == nullptr || velRadS == nullptr)
         return ROBOT_ERR_INVALID_PARAM;
+
+    StepperStateSnapshot snap = {};
+    Stepper_GetStateSnapshot(&snap);
 
     bool homed = true;
     bool running = false;
@@ -394,13 +424,18 @@ RobotResult Robot_GetAllStateRad(float posRad[ROBOT_MAX_JOINTS],
             homed = false;
             continue;
         }
-        if (Joint_IsRunning(id))
+        if (snap.running[i])
             running = true;
 
-        JointResult jr = Joint_GetStateRad(id, &posRad[i], &velRadS[i]);
-        if (jr == JOINT_ERR_POSITION_UNKNOWN)
+        if (!snap.positionValid[i])
+        {
             homed = false;
-        else if (jr != JOINT_OK && firstError == ROBOT_OK)
+            continue;
+        }
+
+        JointResult jr = Joint_ConvertStepsToRad(
+            id, snap.positionSteps[i], snap.velocityStepsPerSec[i], &posRad[i], &velRadS[i]);
+        if (jr != JOINT_OK && firstError == ROBOT_OK)
             firstError = Robot_FromJointResult(jr);
     }
 
@@ -426,4 +461,19 @@ RobotResult Robot_SetZeroMask(uint8_t axisMask)
             firstError = res;
     }
     return firstError;
+}
+
+bool Robot_StartRealTimeEngine(void)
+{
+    return Stepper_StartRealTimeEngine();
+}
+
+void Robot_SetEstop(bool active)
+{
+    Stepper_SetEstop(active);
+}
+
+bool Robot_IsEstop(void)
+{
+    return Stepper_IsEstop();
 }

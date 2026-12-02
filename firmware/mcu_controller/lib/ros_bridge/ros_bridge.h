@@ -1,38 +1,36 @@
-#ifndef SML_ROS_BRIDGE_H_
-#define SML_ROS_BRIDGE_H_
-
 /**
  * @file    ros_bridge.h
- * @brief   Dual-mode (binary RT + ASCII fallback) ROS 2 serial bridge and 100 Hz control task.
+ * @brief   Dual-mode (binary RT + ASCII fallback) ESP-IDF UART0 bridge on Core 0.
  */
 
+#ifndef SML_ROS_BRIDGE_H
+#define SML_ROS_BRIDGE_H
+
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-// Initialize ROS bridge state and start the Core-1 100 Hz motion task (on ESP32).
+// Initialize native ESP-IDF UART0 (921600 baud) and start Core-0 event-driven CommsTask.
 bool RosBridge_Init(void);
 
-// Poll Serial RX without blocking; routes binary SM frames here and ASCII bytes to Tool_FeedChar().
+// Legacy polling hook (no-op when Core-0 CommsTask is active).
 void RosBridge_PollSerial(void);
 
-// Feed a single byte from UART RX into the dual-mode parser.
+// Feed one byte into the dual-mode parser (binary SM frames vs ASCII CLI).
 void RosBridge_FeedByte(uint8_t byte);
 
-// Deterministic 100 Hz motion tick (called by Core-1 FreeRTOS task or unit tests).
+// Legacy tick hook (Core-1 1 kHz MotionTask handles motion & watchdog).
 void RosBridge_MotionTick(uint32_t nowMs);
 
-// Status helpers for diagnostics and unit testing.
+// Thread-safe UART0 output helpers for binary frames and ASCII CLI.
+void RosBridge_WriteBytes(const void *data, size_t len);
+void RosBridge_Printf(const char *fmt, ...);
+void RosBridge_Println(const char *str);
+
+// Diagnostics.
 uint32_t RosBridge_GetCrcErrorCount(void);
 bool RosBridge_IsStreaming(void);
 bool RosBridge_IsEstopActive(void);
 bool RosBridge_IsWatchdogTripped(void);
 
-#ifdef __cplusplus
-}
 #endif
-
-#endif // SML_ROS_BRIDGE_H_

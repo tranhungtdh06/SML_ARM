@@ -4,6 +4,7 @@
 /log/
 /benchmark_results/
 .colcon/
+.pixi/
 colcon_build.log
 compile_commands.json
 

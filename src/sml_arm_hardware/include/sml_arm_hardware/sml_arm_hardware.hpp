@@ -64,9 +64,10 @@ public:
     const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
 private:
-  void io_loop();
-  void start_io_thread();
-  void stop_io_thread();
+  void tx_loop();
+  void rx_loop();
+  void start_io_threads();
+  void stop_io_threads();
   bool send_control_request(uint8_t msg_type, uint8_t axis_mask, uint8_t action, std::string & msg);
   bool push_joint_calibration(std::string & msg);
   void publish_status();
@@ -107,19 +108,22 @@ private:
 
   // Async serial transport & thread synchronization
   SerialTransport serial_;
-  std::thread io_thread_;
+  std::thread tx_thread_;
+  std::thread rx_thread_;
   std::atomic<bool> io_running_{false};
   std::atomic<bool> hw_active_{false};
+  bool win_timer_active_ = false;
 
   std::mutex cmd_mtx_;
   std::condition_variable cmd_cv_;
   SmlArmCommandFrame pending_cmd_{};
   bool cmd_dirty_ = false;
 
-  // Synchronous request slot executed cleanly inside io_thread_
+  // Synchronous request slot executed cleanly inside tx_thread_ / rx_thread_
   struct PendingReq
   {
     bool active = false;
+    bool sent = false;
     bool done = false;
     bool success = false;
     uint8_t msg_type = 0U;
@@ -132,14 +136,26 @@ private:
   std::condition_variable req_cv_;
   PendingReq pending_req_;
 
+  struct TxStamp
+  {
+    uint16_t seq = 0U;
+    std::chrono::steady_clock::time_point tp{};
+    bool valid = false;
+  };
+
   std::mutex state_mtx_;
   SmlArmStateFrame latest_state_{};
   bool has_rx_state_ = false;
   std::chrono::steady_clock::time_point last_rx_tp_{};
+  std::array<TxStamp, 16> tx_stamps_{};
+  size_t tx_stamp_idx_ = 0U;
   double last_rtt_ms_ = 0.0;
+  double max_rtt_ms_ = 0.0;
+  double tx_rate_hz_ = 0.0;
   double rx_rate_hz_ = 0.0;
+  std::atomic<double> write_dt_ms_{10.0};
   uint64_t crc_errors_ = 0;
-  uint16_t next_seq_ = 1U;
+  std::atomic<uint16_t> next_seq_{1U};
 
   // Non-RT ROS 2 diagnostics & safety services
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_set_zero_;

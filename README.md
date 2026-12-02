@@ -59,6 +59,33 @@ colcon build --symlink-install
 source install/setup.bash
 ```
 
+### Windows / Cross-Platform Setup with Pixi (No WSL2 Required)
+
+Run both ROS 2 Jazzy (via RoboStack) and the ESP32-S3 firmware tools in one unified [`pixi.toml`](pixi.toml) environment:
+
+1. Install [Pixi](https://pixi.sh/) (on Windows: `winget install prefix-dev.pixi`, plus Visual Studio 2022 C++ Build Tools for compiling `sml_arm_hardware`).
+2. Install the environment and build all packages:
+   ```powershell
+   pixi install
+   pixi run build
+   ```
+3. Available `pixi run` commands matching every workflow below:
+
+| Function | Pixi Command | Notes / Extra Arguments |
+| :--- | :--- | :--- |
+| **Build workspace** | `pixi run build` | Uses `--merge-install` on Windows, `--symlink-install` on Linux |
+| **Run hardware tests** | `pixi run test` | Runs `sml_arm_hardware` unit tests and prints results |
+| **Full Gazebo + MoveIt 2 + GUI** | `pixi run moveit` | Or `pixi run moveit-fast` for `fast_visual:=true` |
+| **Mock hardware (no Gazebo)** | `pixi run mock` | Or `pixi run demo` for standalone MoveIt RViz demo |
+| **Gazebo sim / Control Studio GUI** | `pixi run sim` / `pixi run gui` | Run `sim` in Terminal 1 and `gui` in Terminal 2 |
+| **Real hardware (ESP32-S3)** | `pixi run real serial_port:=COM32` | Use `/dev/ttyACM0` on Linux; add `auto_zero:=true` if at home |
+| **Real hardware services** | `pixi run set-zero`, `pixi run estop`, `pixi run clear-estop` | Also `pixi run hw-status` to echo `/sml_arm_hardware/status` |
+| **URDF inspection** | `pixi run display` | Launches `display.launch.py` |
+| **Pick-and-Place demo** | `pixi run pick-place` | Pass `-- --loop --speed-scale 1.5` for looping |
+| **FK / IK / CLI commander** | `pixi run fk ...`, `pixi run ik ...`, `pixi run commander ...` | Forward args directly, e.g. `pixi run commander --pose ready` |
+| **Sync calibration** | `pixi run sync-calib` | Syncs `calibration_profile.json` to MoveIt 2, URDF & firmware |
+| **Firmware build / flash / GUI** | `pixi run fw-build`, `pixi run fw-upload`, `pixi run fw-gui` | Builds/uploads `firmware/mcu_controller` or opens `sml_arm_gui` |
+
 ---
 
 ## Quick Start (ROS 2 Simulation & MoveIt 2)

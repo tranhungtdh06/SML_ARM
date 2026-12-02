@@ -47,7 +47,13 @@ private:
     READ_PAYLOAD
   };
 
+#ifdef _WIN32
+  void * handle_ = nullptr;
+  void * rx_event_ = nullptr;
+  void * tx_event_ = nullptr;
+#else
   int fd_ = -1;
+#endif
   RxState rx_state_ = RxState::WAIT_MAGIC_0;
   uint8_t rx_buf_[256] = {};
   size_t rx_idx_ = 0;

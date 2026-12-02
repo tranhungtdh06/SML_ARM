@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
+#ifndef _WIN32
 #include <pty.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 #include <cstring>
 #include <string>
@@ -41,6 +43,7 @@ TEST(ProtocolTest, FrameSizesAndCrc)
     sml_protocol_verify_crc(reinterpret_cast<const uint8_t *>(&cmd), sizeof(cmd)), 0);
 }
 
+#ifndef _WIN32
 TEST(SerialTransportTest, PtyFrameResyncAndCorruptionRejection)
 {
   int master_fd = -1;
@@ -104,5 +107,6 @@ TEST(SerialTransportTest, PtyFrameResyncAndCorruptionRejection)
   ::close(slave_fd);
   ::close(master_fd);
 }
+#endif  // _WIN32
 
 }  // namespace

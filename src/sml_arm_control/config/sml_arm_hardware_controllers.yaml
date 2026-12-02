@@ -29,6 +29,7 @@ arm_trajectory_controller:
     state_publish_rate: 30.0
     action_monitor_rate: 20.0
     allow_partial_joints_goal: false
+    interpolate_from_desired_state: true
     allow_nonzero_velocity_at_trajectory_end: true
     allow_integration_in_goal_trajectories: true
     constraints:

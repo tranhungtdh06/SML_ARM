@@ -7,6 +7,8 @@
 
 #include "tool.h"
 #include "robot.h"
+#include "ros_bridge.h"
+#include "stepper.h"
 #include <Arduino.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,9 +54,9 @@ static const char *Tool_ResultText(RobotResult result)
 static void Tool_PrintResult(RobotResult result, const char *command, uint8_t id)
 {
     if (result == ROBOT_OK)
-        Serial.printf("[OK] %s J%u\n", command, id);
+        RosBridge_Printf("[OK] %s J%u\n", command, id);
     else
-        Serial.printf("[ERROR] %s J%u %s\n", command, id, Tool_ResultText(result));
+        RosBridge_Printf("[ERROR] %s J%u %s\n", command, id, Tool_ResultText(result));
 }
 
 static bool Tool_ParseFloat(const char *text, float *value)
@@ -99,16 +101,16 @@ static bool Tool_ParseJointId(const char *text, uint8_t *id)
 
 static void Tool_PrintHelp(void)
 {
-    Serial.println("[OK] HELP");
-    Serial.println("PING | HELP | STATUS <id> | CONFIG <id>");
-    Serial.println("ZERO <id> | ANGLE <id>");
-    Serial.println("GOTO <id> <deg> | JREL <id> <deg>");
-    Serial.println("GROUP <id> <deg> <id> <deg> ... (2-6 joints, independent profiles)");
-    Serial.println("PPR <id> <steps> | GEAR <id> <ratio>");
-    Serial.println("INVERT <id> <0|1> | LIMIT <id> <min> <max>");
-    Serial.println("SPEED <id> <deg/s> | ACCEL <id> <deg/s2>");
-    Serial.println("LINEAR <id> <deg> | STOP <id> | STOP ALL");
-    Serial.println("ESTOP <id> | ESTOP ALL");
+    RosBridge_Println("[OK] HELP");
+    RosBridge_Println("PING | HELP | STATUS <id> | CONFIG <id>");
+    RosBridge_Println("ZERO <id> | ANGLE <id>");
+    RosBridge_Println("GOTO <id> <deg> | JREL <id> <deg>");
+    RosBridge_Println("GROUP <id> <deg> <id> <deg> ... (2-6 joints, independent profiles)");
+    RosBridge_Println("PPR <id> <steps> | GEAR <id> <ratio>");
+    RosBridge_Println("INVERT <id> <0|1> | LIMIT <id> <min> <max>");
+    RosBridge_Println("SPEED <id> <deg/s> | ACCEL <id> <deg/s2>");
+    RosBridge_Println("LINEAR <id> <deg> | STOP <id> | STOP ALL");
+    RosBridge_Println("ESTOP <id> | ESTOP ALL");
 }
 
 static void Tool_PrintStatus(uint8_t id)
@@ -121,16 +123,16 @@ static void Tool_PrintStatus(uint8_t id)
         return;
     }
 
-    Serial.printf("[OK] STATUS J%u\n", id);
-    Serial.printf("AVAILABLE=%u RUNNING=%u POSITION_VALID=%u\n",
+    RosBridge_Printf("[OK] STATUS J%u\n", id);
+    RosBridge_Printf("AVAILABLE=%u RUNNING=%u POSITION_VALID=%u\n",
                   status.available ? 1U : 0U,
                   status.running ? 1U : 0U,
                   status.positionValid ? 1U : 0U);
 
     if (status.positionValid)
-        Serial.printf("ANGLE=%.4f\n", status.angleDeg);
+        RosBridge_Printf("ANGLE=%.4f\n", status.angleDeg);
     else
-        Serial.printf("[WARN] POSITION_UNKNOWN J%u\n", id);
+        RosBridge_Printf("[WARN] POSITION_UNKNOWN J%u\n", id);
 }
 
 static void Tool_PrintConfig(uint8_t id)
@@ -151,12 +153,12 @@ static void Tool_PrintConfig(uint8_t id)
         return;
     }
 
-    Serial.printf("[OK] CONFIG J%u\n", id);
-    Serial.printf("PPR=%lu GEAR=%.6f INVERT=%u\n",
+    RosBridge_Printf("[OK] CONFIG J%u\n", id);
+    RosBridge_Printf("PPR=%lu GEAR=%.6f INVERT=%u\n",
                   (unsigned long)config.stepsPerRevolution,
                   config.gearRatio, config.inverted ? 1U : 0U);
-    Serial.printf("MIN=%.4f MAX=%.4f\n", config.minAngleDeg, config.maxAngleDeg);
-    Serial.printf("SPEED=%.4f ACCEL=%.4f LINEAR=%.4f\n",
+    RosBridge_Printf("MIN=%.4f MAX=%.4f\n", config.minAngleDeg, config.maxAngleDeg);
+    RosBridge_Printf("SPEED=%.4f ACCEL=%.4f LINEAR=%.4f\n",
                   motion.speedDegS, motion.accelerationDegS2,
                   motion.linearAccelerationDeg);
 }
@@ -178,7 +180,7 @@ static void Tool_UpdateMechanical(uint8_t id, const char *command, char *args[],
         float maximum = 0.0f;
         if (count != 2U || !Tool_ParseFloat(args[0], &minimum) || !Tool_ParseFloat(args[1], &maximum))
         {
-            Serial.println("[ERROR] INVALID_ARGUMENT");
+            RosBridge_Println("[ERROR] INVALID_ARGUMENT");
             return;
         }
         config.minAngleDeg = minimum;
@@ -186,7 +188,7 @@ static void Tool_UpdateMechanical(uint8_t id, const char *command, char *args[],
     }
     else if (count != 1U)
     {
-        Serial.println("[ERROR] INVALID_ARGUMENT");
+        RosBridge_Println("[ERROR] INVALID_ARGUMENT");
         return;
     }
     else if (strcmp(command, "PPR") == 0)
@@ -194,7 +196,7 @@ static void Tool_UpdateMechanical(uint8_t id, const char *command, char *args[],
         uint32_t ppr = 0U;
         if (!Tool_ParseUint32(args[0], &ppr))
         {
-            Serial.println("[ERROR] INVALID_PPR");
+            RosBridge_Println("[ERROR] INVALID_PPR");
             return;
         }
         config.stepsPerRevolution = ppr;
@@ -203,7 +205,7 @@ static void Tool_UpdateMechanical(uint8_t id, const char *command, char *args[],
     {
         if (strcmp(args[0], "0") != 0 && strcmp(args[0], "1") != 0)
         {
-            Serial.println("[ERROR] INVALID_INVERT");
+            RosBridge_Println("[ERROR] INVALID_INVERT");
             return;
         }
         config.inverted = (strcmp(args[0], "1") == 0);
@@ -212,7 +214,7 @@ static void Tool_UpdateMechanical(uint8_t id, const char *command, char *args[],
     {
         if (!Tool_ParseFloat(args[0], &value))
         {
-            Serial.println("[ERROR] INVALID_ARGUMENT");
+            RosBridge_Println("[ERROR] INVALID_ARGUMENT");
             return;
         }
         config.gearRatio = value;
@@ -222,12 +224,12 @@ static void Tool_UpdateMechanical(uint8_t id, const char *command, char *args[],
     Tool_PrintResult(result, command, id);
 
     if (result == ROBOT_OK && !Robot_IsJointAvailable(id))
-        Serial.printf("[WARN] JOINT_NOT_AVAILABLE J%u\n", id);
+        RosBridge_Printf("[WARN] JOINT_NOT_AVAILABLE J%u\n", id);
     else if (result == ROBOT_OK)
     {
         RobotJointStatus status = {};
         if (Robot_GetStatus(id, &status) == ROBOT_OK && !status.positionValid)
-            Serial.printf("[WARN] POSITION_UNKNOWN J%u\n", id);
+            RosBridge_Printf("[WARN] POSITION_UNKNOWN J%u\n", id);
     }
 }
 
@@ -262,7 +264,7 @@ static void Tool_ProcessCommand(char *input)
     {
         if (count >= TOOL_MAX_TOKENS)
         {
-            Serial.println("[ERROR] TOO_MANY_ARGUMENTS");
+            RosBridge_Println("[ERROR] TOO_MANY_ARGUMENTS");
             return;
         }
         tokens[count++] = token;
@@ -277,23 +279,39 @@ static void Tool_ProcessCommand(char *input)
 
     const char *command = tokens[0];
 
-    if (strcmp(command, "HELP") == 0 || strcmp(command, "PING") == 0)
+    if (strcmp(command, "HELP") == 0 || strcmp(command, "PING") == 0 || strcmp(command, "DIAG") == 0)
     {
         if (count != 1U)
         {
-            Serial.println("[ERROR] INVALID_ARGUMENT");
+            RosBridge_Println("[ERROR] INVALID_ARGUMENT");
             return;
         }
         if (strcmp(command, "HELP") == 0)
             Tool_PrintHelp();
+        else if (strcmp(command, "PING") == 0)
+            RosBridge_Println(Robot_IsReady() ? "[OK] PONG" : "[ERROR] ROBOT_NOT_READY");
         else
-            Serial.println(Robot_IsReady() ? "[OK] PONG" : "[ERROR] ROBOT_NOT_READY");
+        {
+            StepperDiagStats diag = {};
+            Stepper_GetDiagnostics(&diag);
+            RosBridge_Printf(
+                "[OK] DIAG ISR_HZ=%lu ISR_CNT=%lu MAX_ISR_CYC=%lu MOTION_TICKS=%lu OVERRUNS=%lu MAX_MOTION_US=%lu SEQ=%lu CRC_ERR=%lu ESTOP=%u\n",
+                (unsigned long)diag.isrRateHz,
+                (unsigned long)diag.isrCount,
+                (unsigned long)diag.maxIsrCycles,
+                (unsigned long)diag.motionTicks,
+                (unsigned long)diag.motionOverruns,
+                (unsigned long)diag.maxMotionUs,
+                (unsigned long)diag.activeStreamSeq,
+                (unsigned long)RosBridge_GetCrcErrorCount(),
+                Stepper_IsEstop() ? 1U : 0U);
+        }
         return;
     }
 
     if (!Robot_IsReady())
     {
-        Serial.println("[ERROR] ROBOT_NOT_READY");
+        RosBridge_Println("[ERROR] ROBOT_NOT_READY");
         return;
     }
 
@@ -301,7 +319,7 @@ static void Tool_ProcessCommand(char *input)
     {
         if (count != 2U)
         {
-            Serial.println("[ERROR] INVALID_ARGUMENT");
+            RosBridge_Println("[ERROR] INVALID_ARGUMENT");
             return;
         }
 
@@ -310,16 +328,16 @@ static void Tool_ProcessCommand(char *input)
         {
             RobotResult result = Robot_StopAll(hardStop);
             if (result == ROBOT_OK)
-                Serial.printf("[OK] %s ALL\n", command);
+                RosBridge_Printf("[OK] %s ALL\n", command);
             else
-                Serial.printf("[ERROR] %s ALL %s\n", command, Tool_ResultText(result));
+                RosBridge_Printf("[ERROR] %s ALL %s\n", command, Tool_ResultText(result));
             return;
         }
 
         uint8_t id = 0U;
         if (!Tool_ParseJointId(tokens[1], &id))
         {
-            Serial.println("[ERROR] INVALID_JOINT_ID");
+            RosBridge_Println("[ERROR] INVALID_JOINT_ID");
             return;
         }
         Tool_PrintResult(Robot_Stop(id, hardStop), command, id);
@@ -330,7 +348,7 @@ static void Tool_ProcessCommand(char *input)
     {
         if (count < 5U || (count % 2U) == 0U)
         {
-            Serial.println("[ERROR] GROUP INVALID_ARGUMENT");
+            RosBridge_Println("[ERROR] GROUP INVALID_ARGUMENT");
             return;
         }
         RobotJointTarget targets[ROBOT_MAX_JOINTS] = {};
@@ -340,29 +358,29 @@ static void Tool_ProcessCommand(char *input)
             if (!Tool_ParseJointId(tokens[1U + 2U * i], &targets[i].jointId) ||
                 !Tool_ParseFloat(tokens[2U + 2U * i], &targets[i].angleDeg))
             {
-                Serial.println("[ERROR] GROUP INVALID_ARGUMENT");
+                RosBridge_Println("[ERROR] GROUP INVALID_ARGUMENT");
                 return;
             }
         }
         uint8_t failed = 0U;
         RobotResult result = Robot_MoveGroup(targets, n, &failed);
         if (result == ROBOT_OK)
-            Serial.println("[OK] GROUP");
+            RosBridge_Println("[OK] GROUP");
         else
-            Serial.printf("[ERROR] GROUP J%u %s\n", failed, Tool_ResultText(result));
+            RosBridge_Printf("[ERROR] GROUP J%u %s\n", failed, Tool_ResultText(result));
         return;
     }
 
     if (count < 2U)
     {
-        Serial.println("[ERROR] MISSING_JOINT_ID");
+        RosBridge_Println("[ERROR] MISSING_JOINT_ID");
         return;
     }
 
     uint8_t id = 0U;
     if (!Tool_ParseJointId(tokens[1], &id))
     {
-        Serial.println("[ERROR] INVALID_JOINT_ID");
+        RosBridge_Println("[ERROR] INVALID_JOINT_ID");
         return;
     }
 
@@ -371,7 +389,7 @@ static void Tool_ProcessCommand(char *input)
     {
         if (count != 2U)
         {
-            Serial.println("[ERROR] INVALID_ARGUMENT");
+            RosBridge_Println("[ERROR] INVALID_ARGUMENT");
             return;
         }
 
@@ -386,7 +404,7 @@ static void Tool_ProcessCommand(char *input)
             float angle = 0.0f;
             RobotResult result = Robot_GetAngle(id, &angle);
             if (result == ROBOT_OK)
-                Serial.printf("[OK] ANGLE J%u %.4f\n", id, angle);
+                RosBridge_Printf("[OK] ANGLE J%u %.4f\n", id, angle);
             else
                 Tool_PrintResult(result, "ANGLE", id);
         }
@@ -404,14 +422,14 @@ static void Tool_ProcessCommand(char *input)
         strcmp(command, "SPEED") != 0 && strcmp(command, "ACCEL") != 0 &&
         strcmp(command, "LINEAR") != 0)
     {
-        Serial.println("[ERROR] UNKNOWN_COMMAND");
+        RosBridge_Println("[ERROR] UNKNOWN_COMMAND");
         return;
     }
 
     float value = 0.0f;
     if (count != 3U || !Tool_ParseFloat(tokens[2], &value))
     {
-        Serial.println("[ERROR] INVALID_ARGUMENT");
+        RosBridge_Println("[ERROR] INVALID_ARGUMENT");
         return;
     }
 
@@ -428,7 +446,6 @@ void Tool_Init(uint32_t baudRate)
     if (s_initialized || baudRate == 0U)
         return;
 
-    Serial.begin(baudRate);
     s_index = 0U;
     s_discardLine = false;
     s_initialized = true;
@@ -464,19 +481,13 @@ void Tool_FeedChar(char c)
     {
         s_index = 0U;
         s_discardLine = true;
-        Serial.println("[ERROR] COMMAND_TOO_LONG");
+        RosBridge_Println("[ERROR] COMMAND_TOO_LONG");
     }
 }
 
 void Tool_Update(void)
 {
-    if (!s_initialized)
-        return;
-
-    while (Serial.available() > 0)
-    {
-        Tool_FeedChar((char)Serial.read());
-    }
+    // Handled by Core-0 event-driven RosBridge_CommsTask -> Tool_FeedChar().
 }
 
 bool Tool_IsReady(void)

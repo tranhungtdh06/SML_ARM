@@ -66,5 +66,9 @@ JointResult Joint_GetStateRad(uint8_t jointId, float *posRad, float *velRadS);
 JointResult Joint_SetStreamMode(uint8_t jointId, bool enable, float accelMultiplier);
 JointResult Joint_StreamTargetRad(uint8_t jointId, float targetRad, float ffVelRadS,
                                   float kp, bool *limitHit);
+JointResult Joint_ConvertStreamTargetRad(uint8_t jointId, float targetRad, float ffVelRadS,
+                                         int32_t *outSteps, float *outFfVelStepsPerSec);
+JointResult Joint_ConvertStepsToRad(uint8_t jointId, int32_t steps, float velStepsPerSec,
+                                    float *outPosRad, float *outVelRadS);
 
 #endif

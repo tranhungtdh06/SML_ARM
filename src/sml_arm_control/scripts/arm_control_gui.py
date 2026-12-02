@@ -43,6 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from arm_kinematics import (  # noqa: E402
     ARM_JOINTS,
     JOINT_LIMITS,
+    JOINT_MAX_ACCELS,
     JOINT_MAX_VELOCITIES,
     POSES,
     clamp_joints,
@@ -594,19 +595,38 @@ class RosBridgeWorker(QtCore.QObject):
         self.stream_joint_trajectory_rt([(positions, max(0.04, reach_time_sec))])
 
     def stream_joint_trajectory_rt(
-        self, waypoints: Sequence[Tuple[Sequence[float], float]]
+        self, waypoints: Sequence[Tuple]
     ) -> None:
         """Publish a low-latency multi-point JointTrajectory topic message for straight-line jogging."""
         if self._rt_traj_pub is None or not waypoints:
             return
         traj = JointTrajectory()
         traj.joint_names = list(ARM_JOINTS)
-        for idx, (positions, t_sec) in enumerate(waypoints):
+        parsed = []
+        for wp in waypoints:
+            if len(wp) == 3:
+                positions, velocities, t_sec = wp
+                parsed.append(([float(p) for p in positions], [float(v) for v in velocities], max(0.04, float(t_sec))))
+            else:
+                positions, t_sec = wp
+                parsed.append(([float(p) for p in positions], None, max(0.04, float(t_sec))))
+
+        for idx, (pos, vel, t_sec) in enumerate(parsed):
             pt = JointTrajectoryPoint()
-            pt.positions = [float(p) for p in positions]
-            if idx == len(waypoints) - 1:
+            pt.positions = pos
+            if vel is not None:
+                pt.velocities = vel
+            elif idx == len(parsed) - 1:
                 pt.velocities = [0.0] * 6
-            pt.time_from_start = duration_from_seconds(max(0.04, float(t_sec)))
+            else:
+                q_prev = parsed[idx - 1][0] if idx > 0 else pos
+                t_prev = parsed[idx - 1][2] if idx > 0 else 0.0
+                dt = max(0.02, t_sec - t_prev)
+                pt.velocities = [
+                    max(-vmax, min(vmax, (pos[j] - q_prev[j]) / dt))
+                    for j, vmax in enumerate(JOINT_MAX_VELOCITIES)
+                ]
+            pt.time_from_start = duration_from_seconds(t_sec)
             traj.points.append(pt)
         self._rt_traj_pub.publish(traj)
 
@@ -618,18 +638,23 @@ class RosBridgeWorker(QtCore.QObject):
             self.motion_finished.emit(False, 'Trajectory action server unavailable')
             return
 
+        min_feasible = compute_segment_duration(
+            self._latest_joints, positions, speed_scale=1.0, min_duration=0.15
+        )
+        eff_duration = max(float(duration_sec), min_feasible)
+
         goal = FollowJointTrajectory.Goal()
         traj = JointTrajectory()
         traj.joint_names = list(ARM_JOINTS)
         pt = JointTrajectoryPoint()
         pt.positions = [float(p) for p in positions]
         pt.velocities = [0.0] * 6
-        pt.time_from_start = duration_from_seconds(max(0.15, duration_sec))
+        pt.time_from_start = duration_from_seconds(eff_duration)
         traj.points = [pt]
         goal.trajectory = traj
 
         self.log_signal.emit(
-            f'Sending ros2_control trajectory: {[round(p, 3) for p in positions]} ({duration_sec:.2f}s)'
+            f'Sending ros2_control trajectory: {[round(p, 3) for p in positions]} ({eff_duration:.2f}s)'
         )
         fut = self._traj_client.send_goal_async(goal)
         fut.add_done_callback(self._on_traj_goal_response)
@@ -910,11 +935,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self._ui_dirty = False
         self._latest_js_hz = 0.0
         self._last_manual_jog_time = 0.0
+        self._manual_jog_deadline = 0.0
         self._last_gripper_drag_time = 0.0
         self._manual_target_pending = False
         self._preview_staged = False
         self._motion_in_flight = False
         self._cart_ref_pose: Optional[Tuple[List[float], List[float]]] = None
+        self._cart_hold_active = False
+        self._cart_hold_pending_press = False
+        self._cart_hold_axis = 0
+        self._cart_hold_sign = 1
+        self._cart_hold_is_linear = True
+        self._cart_hold_speed_frac = 0.0
+        self._cart_last_vel: List[float] = [0.0] * 6
 
         self.bridge = RosBridgeWorker(ros_args=ros_args)
         self.bridge.joint_states_received.connect(self._on_joint_states)
@@ -929,6 +962,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._rt_cooldown_timer.setSingleShot(True)
         self._rt_cooldown_timer.setInterval(33)
         self._rt_cooldown_timer.timeout.connect(self._on_rt_cooldown_done)
+
+        self._cart_hold_delay_timer = QtCore.QTimer(self)
+        self._cart_hold_delay_timer.setSingleShot(True)
+        self._cart_hold_delay_timer.setInterval(180)
+        self._cart_hold_delay_timer.timeout.connect(self._on_cart_hold_start)
+
+        self._cart_hold_timer = QtCore.QTimer(self)
+        self._cart_hold_timer.setInterval(60)
+        self._cart_hold_timer.timeout.connect(self._on_cart_hold_tick)
 
         self._ui_refresh_timer = QtCore.QTimer(self)
         self._ui_refresh_timer.setInterval(33)
@@ -1229,23 +1271,19 @@ class MainWindow(QtWidgets.QMainWindow):
         for col_idx, (label, axis_idx, is_lin) in enumerate(axes[:3]):
             bm = QtWidgets.QPushButton(f'-{label}')
             bp = QtWidgets.QPushButton(f'+{label}')
-            for btn in (bm, bp):
-                btn.setAutoRepeat(True)
-                btn.setAutoRepeatDelay(150)
-                btn.setAutoRepeatInterval(40)
-            bm.clicked.connect(lambda _c, a=axis_idx, s=-1, lin=is_lin: self._cartesian_jog(a, s, lin))
-            bp.clicked.connect(lambda _c, a=axis_idx, s=+1, lin=is_lin: self._cartesian_jog(a, s, lin))
+            bm.pressed.connect(lambda a=axis_idx, s=-1, lin=is_lin: self._on_cart_jog_pressed(a, s, lin))
+            bp.pressed.connect(lambda a=axis_idx, s=+1, lin=is_lin: self._on_cart_jog_pressed(a, s, lin))
+            bm.released.connect(self._on_cart_jog_released)
+            bp.released.connect(self._on_cart_jog_released)
             jog_grid.addWidget(bp, 0, col_idx)
             jog_grid.addWidget(bm, 1, col_idx)
         for col_idx, (label, axis_idx, is_lin) in enumerate(axes[3:]):
             bm = QtWidgets.QPushButton(f'-{label}')
             bp = QtWidgets.QPushButton(f'+{label}')
-            for btn in (bm, bp):
-                btn.setAutoRepeat(True)
-                btn.setAutoRepeatDelay(150)
-                btn.setAutoRepeatInterval(40)
-            bm.clicked.connect(lambda _c, a=axis_idx, s=-1, lin=is_lin: self._cartesian_jog(a, s, lin))
-            bp.clicked.connect(lambda _c, a=axis_idx, s=+1, lin=is_lin: self._cartesian_jog(a, s, lin))
+            bm.pressed.connect(lambda a=axis_idx, s=-1, lin=is_lin: self._on_cart_jog_pressed(a, s, lin))
+            bp.pressed.connect(lambda a=axis_idx, s=+1, lin=is_lin: self._on_cart_jog_pressed(a, s, lin))
+            bm.released.connect(self._on_cart_jog_released)
+            bp.released.connect(self._on_cart_jog_released)
             jog_grid.addWidget(bp, 2, col_idx)
             jog_grid.addWidget(bm, 3, col_idx)
         jog_v.addLayout(jog_grid)
@@ -1476,13 +1514,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _rt_reach_time(self) -> float:
         vel_scale = max(0.05, self.spin_vel.value() / 100.0)
-        base_dt = max(0.04, 0.08 / vel_scale)
-        worst_dt = base_dt
-        for t, a, vmax in zip(self._target_joints, self._actual_joints, JOINT_MAX_VELOCITIES):
-            dt = abs(t - a) / max(1e-3, vmax * vel_scale)
-            if dt > worst_dt:
-                worst_dt = dt
-        return worst_dt
+        q_ref = self._actual_joints if self._first_js_received else self._target_joints
+        min_dt = max(0.08, 0.10 / vel_scale)
+        reach_t = compute_segment_duration(
+            q_ref, self._target_joints, speed_scale=vel_scale, min_duration=min_dt
+        )
+        self._manual_jog_deadline = max(self._manual_jog_deadline, time.monotonic() + reach_t + 0.5)
+        return reach_t
 
     def _queue_rt_stream(self) -> None:
         if not self._rt_in_cooldown:
@@ -1594,10 +1632,17 @@ class MainWindow(QtWidgets.QMainWindow):
         target_rpy: Sequence[float],
         q_target: Sequence[float],
         speed_mult: float = 1.0,
-    ) -> List[Tuple[List[float], float]]:
-        """Interpolate straight-line Cartesian waypoints from actual pose to target pose."""
+        q_start_override: Optional[Sequence[float]] = None,
+        rest_to_rest: bool = True,
+        end_velocity_scale: float = 0.0,
+    ) -> List[Tuple[List[float], List[float], float]]:
+        """Interpolate straight-line Cartesian waypoints with physics-feasible timing & velocities."""
+        del end_velocity_scale
         vel_scale = max(0.05, (self.spin_vel.value() / 100.0) * max(0.1, float(speed_mult)))
-        q_start = list(self._actual_joints if self._first_js_received else self._target_joints)
+        if q_start_override is not None:
+            q_start = [float(v) for v in q_start_override]
+        else:
+            q_start = list(self._actual_joints if self._first_js_received else self._target_joints)
         fk_start = compute_fk_local(q_start, frame='world')
         xyz0 = fk_start['xyz']
         rpy0 = fk_start['rpy']
@@ -1606,7 +1651,7 @@ class MainWindow(QtWidgets.QMainWindow):
         drpy = [math.atan2(math.sin(b - a), math.cos(b - a)) for a, b in zip(rpy0, target_rpy)]
         rot_dist = max(abs(d) for d in drpy)
 
-        n_sub = max(1, min(6, int(math.ceil(max(cart_dist / 0.010, rot_dist / math.radians(4.0))))))
+        n_sub = max(1, min(8, int(math.ceil(max(cart_dist / 0.008, rot_dist / math.radians(3.5))))))
         q_list: List[List[float]] = []
         q_prev = q_start
         for step_i in range(1, n_sub):
@@ -1624,23 +1669,282 @@ class MainWindow(QtWidgets.QMainWindow):
 
         q_list.append([float(v) for v in q_target])
 
-        # Time each sub-segment by continuous velocity rather than rest-to-rest cubic timing
-        waypoints: List[Tuple[List[float], float]] = []
+        # Compute total physically feasible duration respecting both velocity and acceleration limits.
+        if rest_to_rest:
+            total_t = compute_segment_duration(q_start, q_list[-1], speed_scale=vel_scale, min_duration=0.12)
+        else:
+            total_t = max(
+                0.06,
+                max(
+                    abs(b - a) / max(1e-3, vmax * vel_scale)
+                    for a, b, vmax in zip(q_start, q_list[-1], JOINT_MAX_VELOCITIES)
+                ),
+            )
+
+        # Ensure every sub-segment respects per-joint max velocity and acceleration bounds.
+        raw_dts: List[float] = []
         q_prev = q_start
-        t_cum = 0.0
-        for idx, q_wp in enumerate(q_list):
+        for q_wp in q_list:
             dt_vel = max(
                 abs(b - a) / max(1e-3, vmax * vel_scale)
                 for a, b, vmax in zip(q_prev, q_wp, JOINT_MAX_VELOCITIES)
             )
-            dt_seg = max(0.03 if idx < len(q_list) - 1 else 0.06, dt_vel)
-            t_cum += dt_seg
-            waypoints.append((q_wp, t_cum))
+            raw_dts.append(max(0.02, dt_vel))
             q_prev = q_wp
+
+        sum_raw = sum(raw_dts)
+        scale_t = max(1.0, total_t / max(1e-4, sum_raw))
+        dts = [dt * scale_t for dt in raw_dts]
+
+        # Enforce acceleration feasibility on first & last segments when starting/stopping at rest.
+        if rest_to_rest and len(q_list) >= 1:
+            dt0_min = max(
+                math.sqrt(2.0 * abs(b - a) / max(1e-4, amax * vel_scale))
+                for a, b, amax in zip(q_start, q_list[0], JOINT_MAX_ACCELS)
+            )
+            if dts[0] < dt0_min:
+                dts[0] = dt0_min
+            if len(q_list) >= 2:
+                dtn_min = max(
+                    math.sqrt(2.0 * abs(b - a) / max(1e-4, amax * vel_scale))
+                    for a, b, amax in zip(q_list[-2], q_list[-1], JOINT_MAX_ACCELS)
+                )
+                if dts[-1] < dtn_min:
+                    dts[-1] = dtn_min
+
+        waypoints: List[Tuple[List[float], List[float], float]] = []
+        t_cum = 0.0
+        for idx, q_wp in enumerate(q_list):
+            t_cum += dts[idx]
+            if idx == len(q_list) - 1 and rest_to_rest:
+                v_wp = [0.0] * 6
+            elif idx == len(q_list) - 1:
+                q_prev_wp = q_list[idx - 1] if idx > 0 else q_start
+                v_wp = [
+                    max(-vmax * vel_scale, min(vmax * vel_scale, (q_wp[j] - q_prev_wp[j]) / max(1e-3, dts[idx])))
+                    for j, vmax in enumerate(JOINT_MAX_VELOCITIES)
+                ]
+            else:
+                q_prev_wp = q_list[idx - 1] if idx > 0 else q_start
+                q_next_wp = q_list[idx + 1]
+                dt_span = max(1e-3, dts[idx] + dts[idx + 1])
+                v_wp = [
+                    max(-vmax * vel_scale, min(vmax * vel_scale, (q_next_wp[j] - q_prev_wp[j]) / dt_span))
+                    for j, vmax in enumerate(JOINT_MAX_VELOCITIES)
+                ]
+            waypoints.append((q_wp, v_wp, t_cum))
 
         return waypoints
 
-    def _cartesian_jog(self, axis_idx: int, sign: int, is_linear: bool) -> None:
+    def _on_cart_jog_pressed(self, axis_idx: int, sign: int, is_linear: bool) -> None:
+        self._cart_hold_axis = axis_idx
+        self._cart_hold_sign = sign
+        self._cart_hold_is_linear = is_linear
+        self._cart_hold_pending_press = True
+        self._cart_hold_active = False
+        self._cart_hold_delay_timer.start()
+
+    def _on_cart_hold_start(self) -> None:
+        if not self._cart_hold_pending_press:
+            return
+        self._cart_hold_pending_press = False
+        self._cart_hold_active = True
+        self._cart_hold_speed_frac = 0.25
+        self._cart_last_vel = [0.0] * 6
+        if self._cart_ref_pose is None:
+            fk = compute_fk_local(self._target_joints, frame='world')
+            self._cart_ref_pose = (list(fk['xyz']), list(fk['rpy']))
+        self._on_cart_hold_tick()
+        self._cart_hold_timer.start()
+
+    def _on_cart_hold_tick(self) -> None:
+        if not self._cart_hold_active:
+            return
+        if self._cartesian_lookahead_busy():
+            return
+
+        self._cart_hold_speed_frac = min(1.0, self._cart_hold_speed_frac + 0.15)
+        vel_scale = max(0.05, self.spin_vel.value() / 100.0)
+        dt_tick = 0.06
+
+        if self._cart_ref_pose is None:
+            fk = compute_fk_local(self._target_joints, frame='world')
+            xyz0 = list(fk['xyz'])
+            rpy0 = list(fk['rpy'])
+        else:
+            xyz0 = list(self._cart_ref_pose[0])
+            rpy0 = list(self._cart_ref_pose[1])
+
+        if self._cart_hold_is_linear:
+            step_mm = min(float(self.cmb_cart_lin.currentText().split()[0]), 6.0)
+            base_delta = self._cart_hold_sign * (step_mm / 1000.0) * self._cart_hold_speed_frac
+        else:
+            step_deg = min(float(self.cmb_cart_rot.currentText().rstrip('°')), 3.0)
+            base_delta = self._cart_hold_sign * math.radians(step_deg) * self._cart_hold_speed_frac
+
+        # Probe one step to ensure all 6 joints stay within 85% of their velocity limits.
+        xyz_probe = list(xyz0)
+        rpy_probe = list(rpy0)
+        if self._cart_hold_is_linear:
+            xyz_probe[self._cart_hold_axis] += base_delta
+        else:
+            rpy_probe[self._cart_hold_axis - 3] += base_delta
+
+        ok, q_probe, pos_err, rot_err = compute_ik_local(
+            xyz_probe,
+            target_rpy=rpy_probe,
+            seed_joints=self._target_joints,
+            frame='world',
+            position_only=False,
+            fast_jog=True,
+        )
+        if not ok:
+            self._log(
+                f'WARN: Cartesian jog unreachable (pos_err={pos_err * 1000:.1f} mm, '
+                f'rot_err={math.degrees(rot_err):.1f}°).'
+            )
+            return
+
+        _, _, cur_cond = compute_jacobian_metrics(self._target_joints, frame='world')
+        new_sigma, _, new_cond = compute_jacobian_metrics(q_probe, frame='world')
+        if (new_cond > 150.0 or new_sigma < 0.01) and (new_cond >= cur_cond):
+            msg = f'Blocked Cartesian jog: approaching singularity (κ={new_cond:.1f}, σ_min={new_sigma:.4f}).'
+            self.lbl_ik_status.setText(f'IK Status: {msg}')
+            self._log(f'WARN: {msg}')
+            return
+
+        sing_scale = max(0.35, 40.0 / new_cond) if new_cond > 40.0 else 1.0
+        max_v_ratio = max(
+            abs(float(q_probe[j]) - self._target_joints[j]) / max(1e-4, dt_tick * 0.85 * vmax * vel_scale * sing_scale)
+            for j, vmax in enumerate(JOINT_MAX_VELOCITIES)
+        )
+        step_scale = min(1.0, sing_scale / max(1.0, max_v_ratio))
+        delta = base_delta * step_scale
+
+        # Build 3-point straight-line lookahead horizon (0.06s, 0.12s, 0.18s) so JTC never starves.
+        horizon_wps: List[Tuple[List[float], List[float], float]] = []
+        q_prev = list(self._target_joints)
+        xyz_cur = list(xyz0)
+        rpy_cur = list(rpy0)
+        q_first: Optional[List[float]] = None
+        xyz_first: Optional[List[float]] = None
+        rpy_first: Optional[List[float]] = None
+        v_first: Optional[List[float]] = None
+
+        for h_idx in range(1, 4):
+            if self._cart_hold_is_linear:
+                xyz_cur[self._cart_hold_axis] += delta
+            else:
+                rpy_cur[self._cart_hold_axis - 3] += delta
+            ok_h, q_h, _, _ = compute_ik_local(
+                xyz_cur,
+                target_rpy=rpy_cur,
+                seed_joints=q_prev,
+                frame='world',
+                position_only=False,
+                fast_jog=True,
+            )
+            if not ok_h:
+                break
+            q_h_list = [float(v) for v in q_h]
+            if math.degrees(max(abs(a - b) for a, b in zip(q_h_list, q_prev))) > 18.0:
+                break
+            v_h = [
+                max(-vmax * vel_scale, min(vmax * vel_scale, (q_h_list[j] - q_prev[j]) / dt_tick))
+                for j, vmax in enumerate(JOINT_MAX_VELOCITIES)
+            ]
+            horizon_wps.append((q_h_list, v_h, h_idx * dt_tick))
+            if h_idx == 1:
+                q_first = q_h_list
+                xyz_first = list(xyz_cur)
+                rpy_first = list(rpy_cur)
+                v_first = v_h
+            q_prev = q_h_list
+
+        if not horizon_wps or q_first is None or xyz_first is None or rpy_first is None or v_first is None:
+            return
+
+        self._cart_ref_pose = (xyz_first, rpy_first)
+        self._target_joints = q_first
+        self._cart_last_vel = v_first
+        self._sync_target_widgets()
+        for sp, v in zip(self.ik_spins, xyz_first + [math.degrees(a) for a in rpy_first]):
+            sp.blockSignals(True)
+            sp.setValue(v)
+            sp.blockSignals(False)
+
+        if self.chk_live_jog.isChecked():
+            self._mark_manual_jog(stream_rt=False)
+            self._manual_jog_deadline = max(
+                self._manual_jog_deadline, time.monotonic() + horizon_wps[-1][2] + 0.5
+            )
+            self.bridge.stream_joint_trajectory_rt(horizon_wps)
+        else:
+            self._mark_manual_jog(stream_rt=False)
+
+    def _on_cart_jog_released(self) -> None:
+        self._cart_hold_delay_timer.stop()
+        was_pending = self._cart_hold_pending_press
+        was_active = self._cart_hold_active
+        self._cart_hold_pending_press = False
+        self._cart_hold_active = False
+        self._cart_hold_timer.stop()
+
+        if was_pending:
+            self._cartesian_jog(
+                self._cart_hold_axis, self._cart_hold_sign, self._cart_hold_is_linear
+            )
+        elif was_active and self.chk_live_jog.isChecked():
+            # Monotonic forward braking stop along the held Cartesian axis (zero pullback).
+            vel_scale = max(0.05, self.spin_vel.value() / 100.0)
+            stop_dt = max(
+                0.18,
+                max(
+                    abs(v) / max(1e-3, 0.75 * amax * vel_scale)
+                    for v, amax in zip(self._cart_last_vel, JOINT_MAX_ACCELS)
+                ),
+            )
+            q_stop = [
+                max(lo, min(hi, q + 0.5 * v * stop_dt))
+                for q, v, (lo, hi) in zip(self._target_joints, self._cart_last_vel, JOINT_LIMITS)
+            ]
+            if self._cart_ref_pose is not None:
+                xyz_stop = list(self._cart_ref_pose[0])
+                rpy_stop = list(self._cart_ref_pose[1])
+                if self._cart_hold_is_linear:
+                    step_mm = min(float(self.cmb_cart_lin.currentText().split()[0]), 6.0)
+                    rate = self._cart_hold_sign * (step_mm / 1000.0) * self._cart_hold_speed_frac / 0.06
+                    xyz_stop[self._cart_hold_axis] += 0.5 * rate * stop_dt
+                else:
+                    step_deg = min(float(self.cmb_cart_rot.currentText().rstrip('°')), 3.0)
+                    rate = self._cart_hold_sign * math.radians(step_deg) * self._cart_hold_speed_frac / 0.06
+                    rpy_stop[self._cart_hold_axis - 3] += 0.5 * rate * stop_dt
+                ok_s, q_ik, _, _ = compute_ik_local(
+                    xyz_stop,
+                    target_rpy=rpy_stop,
+                    seed_joints=self._target_joints,
+                    frame='world',
+                    position_only=False,
+                    fast_jog=True,
+                )
+                if ok_s and math.degrees(max(abs(a - b) for a, b in zip(q_ik, self._target_joints))) <= 18.0:
+                    q_stop = [float(v) for v in q_ik]
+                    self._cart_ref_pose = (xyz_stop, rpy_stop)
+
+            self._target_joints = q_stop
+            self._cart_last_vel = [0.0] * 6
+            self._sync_target_widgets()
+            self._manual_jog_deadline = max(self._manual_jog_deadline, time.monotonic() + stop_dt + 0.5)
+            self.bridge.stream_joint_trajectory_rt([(list(q_stop), [0.0] * 6, stop_dt)])
+
+    def _step_cartesian_jog(
+        self,
+        axis_idx: int,
+        sign: int,
+        is_linear: bool,
+        rest_to_rest: bool = True,
+        use_target_frontier: bool = False,
+    ) -> None:
         if self._cartesian_lookahead_busy():
             return
 
@@ -1654,9 +1958,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if is_linear:
             step_mm = float(self.cmb_cart_lin.currentText().split()[0])
+            if not rest_to_rest:
+                step_mm = min(step_mm, 6.0)
             xyz[axis_idx] += sign * (step_mm / 1000.0)
         else:
             step_deg = float(self.cmb_cart_rot.currentText().rstrip('°'))
+            if not rest_to_rest:
+                step_deg = min(step_deg, 3.0)
             rpy[axis_idx - 3] += sign * math.radians(step_deg)
 
         ok, q_sol, pos_err, rot_err = compute_ik_local(
@@ -1689,6 +1997,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log(f'WARN: {msg}')
             return
 
+        q_frontier = list(self._target_joints)
         speed_mult = max(0.35, 40.0 / new_cond) if new_cond > 40.0 else 1.0
         self._cart_ref_pose = (list(xyz), list(rpy))
         self._target_joints = [float(v) for v in q_sol]
@@ -1700,11 +2009,29 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.chk_live_jog.isChecked():
             self._mark_manual_jog(stream_rt=False)
             waypoints = self._build_cartesian_line_waypoints(
-                xyz, rpy, self._target_joints, speed_mult=speed_mult
+                xyz,
+                rpy,
+                self._target_joints,
+                speed_mult=speed_mult,
+                q_start_override=q_frontier if use_target_frontier else None,
+                rest_to_rest=rest_to_rest,
             )
+            if waypoints:
+                self._manual_jog_deadline = max(
+                    self._manual_jog_deadline, time.monotonic() + waypoints[-1][2] + 0.5
+                )
             self.bridge.stream_joint_trajectory_rt(waypoints)
         else:
             self._mark_manual_jog(stream_rt=False)
+
+    def _cartesian_jog(self, axis_idx: int, sign: int, is_linear: bool) -> None:
+        self._step_cartesian_jog(
+            axis_idx,
+            sign,
+            is_linear,
+            rest_to_rest=True,
+            use_target_frontier=self._manual_target_pending,
+        )
 
     def _request_ik(self, execute: bool) -> None:
         xyz = [self.ik_spins[0].value(), self.ik_spins[1].value(), self.ik_spins[2].value()]
@@ -2047,7 +2374,8 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         if self._manual_target_pending:
             max_err = max(abs(a - t) for a, t in zip(self._actual_joints, self._target_joints))
-            if not any_joint_drag and (max_err < 0.015 or (now - self._last_manual_jog_time) > 1.0):
+            deadline = max(self._manual_jog_deadline, self._last_manual_jog_time + 1.0)
+            if not any_joint_drag and not self._cart_hold_active and (max_err < 0.015 or now > deadline):
                 self._manual_target_pending = False
 
         if not self._ui_dirty:
@@ -2109,6 +2437,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._rt_cooldown_timer.stop()
+        self._cart_hold_delay_timer.stop()
+        self._cart_hold_timer.stop()
         self._ui_refresh_timer.stop()
         self.bridge.stop()
         super().closeEvent(event)

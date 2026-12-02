@@ -41,11 +41,17 @@
 
 // ROS 2 real-time binary streaming configuration (single USB-UART @ 921600 baud).
 #define ROS_SERIAL_BAUD_RATE 921600U
-#define ROS_STREAM_RATE_HZ 100U
+#define ROS_STREAM_RATE_HZ 1000U
 #define ROS_WATCHDOG_TIMEOUT_MS 250U
-// Streaming uses step-based FastAccelStepper::moveTo() without KP velocity tracking.
-#define ROS_TRACKING_KP 0.0f
-#define ROS_MIN_TRACK_SPEED_HZ 15U
-#define ROS_STREAM_ACCEL_MULT 1.0f
+// Real-time dual-core DDS stepper engine & 1 kHz braking-bounded servo gains.
+#define STEP_ISR_RATE_HZ 100000U
+#define MOTION_LOOP_RATE_HZ 1000U
+#define STEP_DIR_SETUP_TICKS 5U
+#define ROS_TRACKING_KP 45.0f
+#define ROS_MIN_TRACK_SPEED_HZ 10U
+#define ROS_STREAM_ACCEL_MULT 1.75f
+#define ROS_EXTRAPOLATION_MAX_MS 35U
+#define ROS_EXTRAPOLATION_TAPER_MS 20U
+#define ROS_SETTLE_MIN_SPEED_HZ 150U
 
 #endif // ROBOT_CONFIG_H

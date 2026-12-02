@@ -8,6 +8,20 @@
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
 #include "pluginlib/class_list_macros.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <mmsystem.h>
+#ifdef ERROR
+#undef ERROR
+#endif
+#endif
+
 namespace sml_arm_hardware
 {
 
@@ -15,12 +29,12 @@ namespace
 {
 
 constexpr std::array<JointHardwareConfig, SML_ARM_DOF> kDefaultJointCfgs = {{
-  {1600U, 100.0f, -3.14159f, 3.14159f, 0.5236f, 0.3098f, false},
-  {1600U, 80.0f, -1.57080f, 1.57080f, 0.1571f, 0.1178f, false},
-  {1600U, 100.0f, -2.35619f, 2.35619f, 0.6109f, 0.3622f, false},
-  {1600U, 50.0f, -3.14159f, 3.14159f, 0.6981f, 0.4494f, false},
-  {1600U, 100.0f, -2.09440f, 2.09440f, 0.1571f, 0.1178f, false},
-  {1600U, 100.0f, -3.14159f, 3.14159f, 0.1571f, 0.1178f, false},
+  {1600U, 100.0f, -3.14159f, 3.14159f, 0.4363f, 0.3098f, false},
+  {1600U, 80.0f, -1.57080f, 1.57080f, 0.3491f, 0.2618f, false},
+  {1600U, 100.0f, -2.35619f, 2.35619f, 0.4363f, 0.3098f, false},
+  {1600U, 50.0f, -3.14159f, 3.14159f, 0.6981f, 0.5236f, false},
+  {1600U, 50.0f, -2.09440f, 2.09440f, 0.6981f, 0.5236f, false},
+  {1600U, 50.0f, -3.14159f, 3.14159f, 0.6981f, 0.5236f, false},
 }};
 
 bool ends_with(const std::string & str, const std::string & suffix)
@@ -62,8 +76,13 @@ void finalize_frame_crc(uint8_t * frame, size_t total_size)
 
 SmlArmHardware::~SmlArmHardware()
 {
-  stop_io_thread();
-  serial_.close();
+  stop_io_threads();
+#ifdef _WIN32
+  if (win_timer_active_) {
+    ::timeEndPeriod(1);
+    win_timer_active_ = false;
+  }
+#endif
 }
 
 hardware_interface::CallbackReturn SmlArmHardware::on_init(
@@ -179,10 +198,24 @@ hardware_interface::CallbackReturn SmlArmHardware::on_configure(
     return hardware_interface::CallbackReturn::ERROR;
   }
 
+#ifdef _WIN32
+  if (!win_timer_active_) {
+    if (::timeBeginPeriod(1) == TIMERR_NOERROR) {
+      win_timer_active_ = true;
+    }
+  }
+#endif
+
   {
     std::lock_guard<std::mutex> lk(state_mtx_);
     has_rx_state_ = false;
     latest_state_ = {};
+    tx_stamps_.fill({});
+    tx_stamp_idx_ = 0U;
+    last_rtt_ms_ = 0.0;
+    max_rtt_ms_ = 0.0;
+    tx_rate_hz_ = 0.0;
+    rx_rate_hz_ = 0.0;
   }
   {
     std::lock_guard<std::mutex> lk(cmd_mtx_);
@@ -196,7 +229,7 @@ hardware_interface::CallbackReturn SmlArmHardware::on_configure(
     pending_cmd_.gripper_pos_m[1] = 0.038f;
   }
 
-  start_io_thread();
+  start_io_threads();
 
   // Wait up to 1.5s for initial MCU state packet.
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
@@ -217,8 +250,13 @@ hardware_interface::CallbackReturn SmlArmHardware::on_configure(
       get_logger(),
       "No SML binary telemetry from ESP32-S3 on %s @ %d baud.",
       serial_port_.c_str(), baud_rate_);
-    stop_io_thread();
-    serial_.close();
+    stop_io_threads();
+#ifdef _WIN32
+    if (win_timer_active_) {
+      ::timeEndPeriod(1);
+      win_timer_active_ = false;
+    }
+#endif
     return hardware_interface::CallbackReturn::ERROR;
   }
 
@@ -352,8 +390,13 @@ hardware_interface::CallbackReturn SmlArmHardware::on_cleanup(
 {
   hw_active_.store(false, std::memory_order_release);
   status_timer_.reset();
-  stop_io_thread();
-  serial_.close();
+  stop_io_threads();
+#ifdef _WIN32
+  if (win_timer_active_) {
+    ::timeEndPeriod(1);
+    win_timer_active_ = false;
+  }
+#endif
   return hardware_interface::CallbackReturn::SUCCESS;
 }
 
@@ -406,6 +449,11 @@ hardware_interface::return_type SmlArmHardware::write(
     return hardware_interface::return_type::OK;
   }
 
+  const double raw_dt_ms = period.seconds() * 1000.0;
+  if (std::isfinite(raw_dt_ms) && raw_dt_ms > 0.1 && raw_dt_ms < 500.0) {
+    const double prev_dt = write_dt_ms_.load(std::memory_order_relaxed);
+    write_dt_ms_.store(0.85 * prev_dt + 0.15 * raw_dt_ms, std::memory_order_relaxed);
+  }
   const double dt = std::clamp(period.seconds(), 0.002, 0.10);
   std::array<float, SML_ARM_DOF> cmd_pos{};
   std::array<float, SML_ARM_DOF> cmd_vel{};
@@ -467,31 +515,36 @@ hardware_interface::return_type SmlArmHardware::write(
   return hardware_interface::return_type::OK;
 }
 
-void SmlArmHardware::start_io_thread()
+void SmlArmHardware::start_io_threads()
 {
   if (io_running_.load()) {
     return;
   }
   io_running_.store(true);
-  io_thread_ = std::thread(&SmlArmHardware::io_loop, this);
+  rx_thread_ = std::thread(&SmlArmHardware::rx_loop, this);
+  tx_thread_ = std::thread(&SmlArmHardware::tx_loop, this);
 }
 
-void SmlArmHardware::stop_io_thread()
+void SmlArmHardware::stop_io_threads()
 {
   io_running_.store(false);
   cmd_cv_.notify_all();
   req_cv_.notify_all();
-  if (io_thread_.joinable()) {
-    io_thread_.join();
+  serial_.close();
+  if (tx_thread_.joinable()) {
+    tx_thread_.join();
+  }
+  if (rx_thread_.joinable()) {
+    rx_thread_.join();
   }
 }
 
-void SmlArmHardware::io_loop()
+void SmlArmHardware::tx_loop()
 {
-  auto prev_rx_tp = std::chrono::steady_clock::now();
+  auto prev_tx_tp = std::chrono::steady_clock::now();
+  bool has_tx = false;
 
   while (io_running_.load(std::memory_order_acquire)) {
-    // 1. Wait for new RT write() wakeup or 20 ms idle telemetry poll.
     SmlArmCommandFrame cmd_to_send{};
     {
       std::unique_lock<std::mutex> lock(cmd_mtx_);
@@ -505,110 +558,120 @@ void SmlArmHardware::io_loop()
       cmd_to_send = pending_cmd_;
     }
 
-    // 2. Service any synchronous non-RT request (HOME, ESTOP, CONFIG) cleanly on serial bus.
+    // 1. Transmit any pending non-RT control/config request without blocking for ACK.
     {
       std::vector<uint8_t> req_bytes;
-      uint16_t req_seq = 0U;
-      uint8_t req_type = 0U;
-      bool has_req = false;
       {
         std::lock_guard<std::mutex> rlk(req_mtx_);
-        if (pending_req_.active && !pending_req_.done) {
+        if (pending_req_.active && !pending_req_.sent && !pending_req_.done) {
           req_bytes = pending_req_.raw;
-          req_seq = pending_req_.seq;
-          req_type = pending_req_.msg_type;
-          has_req = true;
+          pending_req_.sent = true;
         }
       }
-      if (has_req) {
+      if (!req_bytes.empty()) {
         std::string err;
-        bool ack_ok = false;
-        uint8_t ack_err = 255U;
-        if (serial_.write_all(req_bytes.data(), req_bytes.size(), err)) {
-          const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
-          uint8_t rx_buf[256];
-          while (std::chrono::steady_clock::now() < deadline && io_running_.load()) {
-            uint8_t mtype = 0U;
-            size_t flen = 0U;
-            const int rc = serial_.read_frame(
-              rx_buf, sizeof(rx_buf), mtype, flen, 20, crc_errors_, err);
-            if (rc < 0) {
-              break;
-            }
-            if (rc > 0 && mtype == SML_MSG_ACK && flen == sizeof(SmlArmAckFrame)) {
-              SmlArmAckFrame ack{};
-              std::memcpy(&ack, rx_buf, sizeof(ack));
-              if (ack.seq == req_seq && ack.acked_msg_type == req_type) {
-                ack_err = ack.error_code;
-                ack_ok = (ack.error_code == 0U);
-                break;
-              }
-            } else if (rc > 0 && mtype == SML_MSG_STATE_JOINTS && flen == sizeof(SmlArmStateFrame)) {
-              SmlArmStateFrame st{};
-              std::memcpy(&st, rx_buf, sizeof(st));
-              std::lock_guard<std::mutex> slk(state_mtx_);
-              latest_state_ = st;
-              has_rx_state_ = true;
-              last_rx_tp_ = std::chrono::steady_clock::now();
-            }
+        if (!serial_.write_all(req_bytes.data(), req_bytes.size(), err)) {
+          std::lock_guard<std::mutex> rlk(req_mtx_);
+          if (pending_req_.active && !pending_req_.done) {
+            pending_req_.done = true;
+            pending_req_.success = false;
+            pending_req_.error_code = 255U;
+            pending_req_.detail = err.empty() ? "Serial write failed" : err;
+            req_cv_.notify_all();
           }
         }
-        {
-          std::lock_guard<std::mutex> rlk(req_mtx_);
-          pending_req_.done = true;
-          pending_req_.success = ack_ok;
-          pending_req_.error_code = ack_err;
-          pending_req_.detail = err.empty() ? (ack_ok ? "OK" : "MCU rejected request") : err;
-        }
-        req_cv_.notify_all();
       }
     }
 
-    // 3. Transmit RT SmlArmCommandFrame and collect immediate SmlArmStateFrame reply.
-    cmd_to_send.seq = next_seq_++;
+    // 2. Transmit RT SmlArmCommandFrame immediately (full-duplex; rx_loop handles replies).
+    const uint16_t seq = next_seq_.fetch_add(1U, std::memory_order_relaxed);
+    cmd_to_send.seq = seq;
     finalize_frame_crc(reinterpret_cast<uint8_t *>(&cmd_to_send), sizeof(cmd_to_send));
 
     const auto tx_tp = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> slk(state_mtx_);
+      tx_stamps_[tx_stamp_idx_] = {seq, tx_tp, true};
+      tx_stamp_idx_ = (tx_stamp_idx_ + 1U) % tx_stamps_.size();
+      if (has_tx) {
+        const double dt_tx = std::chrono::duration<double>(tx_tp - prev_tx_tp).count();
+        if (dt_tx > 1e-4) {
+          tx_rate_hz_ = 0.85 * tx_rate_hz_ + 0.15 * (1.0 / dt_tx);
+        }
+      }
+      prev_tx_tp = tx_tp;
+      has_tx = true;
+    }
+
     std::string err;
     if (!serial_.write_all(reinterpret_cast<const uint8_t *>(&cmd_to_send), sizeof(cmd_to_send), err)) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Serial TX error: %s", err.c_str());
+    }
+  }
+}
+
+void SmlArmHardware::rx_loop()
+{
+  auto prev_rx_tp = std::chrono::steady_clock::now();
+  bool has_prev_rx = false;
+  uint8_t rx_buf[256];
+
+  while (io_running_.load(std::memory_order_acquire)) {
+    uint8_t mtype = 0U;
+    size_t flen = 0U;
+    std::string err;
+    const int rc = serial_.read_frame(
+      rx_buf, sizeof(rx_buf), mtype, flen, 20, crc_errors_, err);
+    if (rc < 0) {
+      if (io_running_.load(std::memory_order_acquire)) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Serial RX error: %s", err.c_str());
+      }
+      continue;
+    }
+    if (rc == 0) {
       continue;
     }
 
-    uint8_t rx_buf[256];
-    uint8_t mtype = 0U;
-    size_t flen = 0U;
-    const auto wait_deadline = tx_tp + std::chrono::milliseconds(15);
-    while (std::chrono::steady_clock::now() < wait_deadline && io_running_.load()) {
-      const int rem_ms = static_cast<int>(std::max<int64_t>(
-        1, std::chrono::duration_cast<std::chrono::milliseconds>(
-          wait_deadline - std::chrono::steady_clock::now()).count()));
-      const int rc = serial_.read_frame(
-        rx_buf, sizeof(rx_buf), mtype, flen, rem_ms, crc_errors_, err);
-      if (rc < 0) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Serial RX error: %s", err.c_str());
-        break;
+    if (mtype == SML_MSG_ACK && flen == sizeof(SmlArmAckFrame)) {
+      SmlArmAckFrame ack{};
+      std::memcpy(&ack, rx_buf, sizeof(ack));
+      std::lock_guard<std::mutex> rlk(req_mtx_);
+      if (pending_req_.active && !pending_req_.done &&
+          ack.seq == pending_req_.seq && ack.acked_msg_type == pending_req_.msg_type) {
+        pending_req_.done = true;
+        pending_req_.error_code = ack.error_code;
+        pending_req_.success = (ack.error_code == 0U);
+        pending_req_.detail = pending_req_.success ? "OK" : "MCU rejected request";
+        req_cv_.notify_all();
       }
-      if (rc > 0 && mtype == SML_MSG_STATE_JOINTS && flen == sizeof(SmlArmStateFrame)) {
-        SmlArmStateFrame st{};
-        std::memcpy(&st, rx_buf, sizeof(st));
-        const auto rx_tp = std::chrono::steady_clock::now();
-        const double rtt_ms = std::chrono::duration<double, std::milli>(rx_tp - tx_tp).count();
-        const double dt_rx = std::chrono::duration<double>(rx_tp - prev_rx_tp).count();
-        prev_rx_tp = rx_tp;
+    } else if (mtype == SML_MSG_STATE_JOINTS && flen == sizeof(SmlArmStateFrame)) {
+      SmlArmStateFrame st{};
+      std::memcpy(&st, rx_buf, sizeof(st));
+      const auto rx_tp = std::chrono::steady_clock::now();
 
-        std::lock_guard<std::mutex> slk(state_mtx_);
-        latest_state_ = st;
-        has_rx_state_ = true;
-        last_rx_tp_ = rx_tp;
-        last_rtt_ms_ = 0.8 * last_rtt_ms_ + 0.2 * rtt_ms;
-        if (dt_rx > 1e-4) {
-          rx_rate_hz_ = 0.85 * rx_rate_hz_ + 0.15 * (1.0 / dt_rx);
-        }
-        if (st.seq == cmd_to_send.seq) {
+      std::lock_guard<std::mutex> slk(state_mtx_);
+      for (const auto & ts : tx_stamps_) {
+        if (ts.valid && ts.seq == st.seq) {
+          const double rtt_ms = std::chrono::duration<double, std::milli>(rx_tp - ts.tp).count();
+          last_rtt_ms_ = (last_rtt_ms_ <= 0.0) ? rtt_ms : (0.8 * last_rtt_ms_ + 0.2 * rtt_ms);
+          if (rtt_ms > max_rtt_ms_) {
+            max_rtt_ms_ = rtt_ms;
+          }
           break;
         }
       }
+      if (has_prev_rx) {
+        const double dt_rx = std::chrono::duration<double>(rx_tp - prev_rx_tp).count();
+        if (dt_rx > 1e-4) {
+          rx_rate_hz_ = 0.85 * rx_rate_hz_ + 0.15 * (1.0 / dt_rx);
+        }
+      }
+      prev_rx_tp = rx_tp;
+      has_prev_rx = true;
+
+      latest_state_ = st;
+      has_rx_state_ = true;
+      last_rx_tp_ = rx_tp;
     }
   }
 }
@@ -621,13 +684,14 @@ bool SmlArmHardware::send_control_request(
   req.magic[1] = SML_PROTOCOL_MAGIC_1;
   req.version = SML_PROTOCOL_VERSION;
   req.msg_type = msg_type;
-  req.seq = next_seq_++;
+  req.seq = next_seq_.fetch_add(1U, std::memory_order_relaxed);
   req.axis_mask = axis_mask;
   req.action = action;
   finalize_frame_crc(reinterpret_cast<uint8_t *>(&req), sizeof(req));
 
   std::unique_lock<std::mutex> rlk(req_mtx_);
   pending_req_.active = true;
+  pending_req_.sent = false;
   pending_req_.done = false;
   pending_req_.success = false;
   pending_req_.msg_type = msg_type;
@@ -658,7 +722,7 @@ bool SmlArmHardware::push_joint_calibration(std::string & msg)
   cfg.magic[1] = SML_PROTOCOL_MAGIC_1;
   cfg.version = SML_PROTOCOL_VERSION;
   cfg.msg_type = SML_MSG_CONFIG_JOINTS;
-  cfg.seq = next_seq_++;
+  cfg.seq = next_seq_.fetch_add(1U, std::memory_order_relaxed);
   cfg.invert_mask = 0U;
   for (size_t i = 0; i < SML_ARM_DOF; ++i) {
     if (joint_cfgs_[i].invert) {
@@ -675,6 +739,7 @@ bool SmlArmHardware::push_joint_calibration(std::string & msg)
 
   std::unique_lock<std::mutex> rlk(req_mtx_);
   pending_req_.active = true;
+  pending_req_.sent = false;
   pending_req_.done = false;
   pending_req_.success = false;
   pending_req_.msg_type = SML_MSG_CONFIG_JOINTS;
@@ -706,14 +771,20 @@ void SmlArmHardware::publish_status()
   SmlArmStateFrame st{};
   bool has_rx = false;
   double rtt_ms = 0.0;
-  double hz = 0.0;
+  double rtt_max_ms = 0.0;
+  double tx_hz = 0.0;
+  double rx_hz = 0.0;
   {
     std::lock_guard<std::mutex> slk(state_mtx_);
     st = latest_state_;
     has_rx = has_rx_state_;
     rtt_ms = last_rtt_ms_;
-    hz = rx_rate_hz_;
+    rtt_max_ms = max_rtt_ms_;
+    max_rtt_ms_ = 0.0;
+    tx_hz = tx_rate_hz_;
+    rx_hz = rx_rate_hz_;
   }
+  const double write_dt_ms = write_dt_ms_.load(std::memory_order_relaxed);
   std::ostringstream oss;
   oss << "connected=" << (has_rx ? 1 : 0)
       << " active=" << (hw_active_.load() ? 1 : 0)
@@ -722,8 +793,11 @@ void SmlArmHardware::publish_status()
       << " estop=" << ((st.status_flags & SML_STATUS_ESTOP) ? 1 : 0)
       << " watchdog=" << ((st.status_flags & SML_STATUS_WATCHDOG_TRIPPED) ? 1 : 0)
       << " limit_hit=" << ((st.status_flags & SML_STATUS_LIMIT_HIT) ? 1 : 0)
+      << " tx_hz=" << tx_hz
+      << " rx_hz=" << rx_hz
       << " rtt_ms=" << rtt_ms
-      << " rx_hz=" << hz
+      << " rtt_max_ms=" << rtt_max_ms
+      << " write_dt_ms=" << write_dt_ms
       << " crc_err=" << crc_errors_;
 
   std_msgs::msg::String msg;

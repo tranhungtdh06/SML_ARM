@@ -134,7 +134,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'serial_port',
-            default_value='/dev/ttyUSB0',
+            default_value='COM32' if os.name == 'nt' else '/dev/ttyACM0',
             description='USB serial port connected to the ESP32-S3 controller.',
         ),
         DeclareLaunchArgument(

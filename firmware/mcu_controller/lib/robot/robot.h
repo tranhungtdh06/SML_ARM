@@ -77,5 +77,8 @@ RobotResult Robot_GetAllStateRad(float posRad[ROBOT_MAX_JOINTS],
                                  bool *allHomed,
                                  bool *anyRunning);
 RobotResult Robot_SetZeroMask(uint8_t axisMask);
+bool Robot_StartRealTimeEngine(void);
+void Robot_SetEstop(bool active);
+bool Robot_IsEstop(void);
 
 #endif

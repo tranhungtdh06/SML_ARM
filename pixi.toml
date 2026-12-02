@@ -1,0 +1,70 @@
+[workspace]
+name = "sml-arm"
+version = "0.1.0"
+description = "SML-Arm ROS 2 Jazzy + ESP32-S3 unified Windows/Linux workspace"
+channels = ["https://prefix.dev/robostack-jazzy", "https://prefix.dev/conda-forge"]
+platforms = ["win-64", "linux-64"]
+
+[dependencies]
+ros-jazzy-desktop = "*"
+ros-jazzy-ros2-control = "*"
+ros-jazzy-ros2-controllers = "*"
+ros-jazzy-moveit = "*"
+ros-jazzy-moveit-configs-utils = "*"
+ros-jazzy-pilz-industrial-motion-planner = "*"
+ros-jazzy-xacro = "*"
+ros-jazzy-robot-state-publisher = "*"
+ros-jazzy-joint-state-publisher = "*"
+ros-jazzy-joint-state-publisher-gui = "*"
+ros-jazzy-ros-gz-sim = "*"
+ros-jazzy-ros-gz-bridge = "*"
+ros-jazzy-gz-ros2-control = "*"
+colcon-common-extensions = "*"
+cmake = "*"
+ninja = "*"
+pkg-config = "*"
+numpy = "*"
+pyqt = "*"
+pyside6 = "*"
+pyserial = "*"
+
+[target.win-64.dependencies]
+vs2022_win-64 = "*"
+
+[target.win-64.activation]
+scripts = ["install/setup.bat"]
+
+[target.linux-64.activation]
+scripts = ["install/setup.bash"]
+
+[tasks]
+moveit = "ros2 launch sml_arm_bringup sml_arm_moveit.launch.py"
+moveit-fast = "ros2 launch sml_arm_bringup sml_arm_moveit.launch.py fast_visual:=true"
+mock = "ros2 launch sml_arm_bringup sml_arm_moveit.launch.py use_sim:=false"
+demo = "ros2 launch sml_arm_moveit_config demo.launch.py"
+sim = "ros2 launch sml_arm_bringup sml_arm_sim.launch.py fast_visual:=true use_rviz:=false"
+gui = "ros2 run sml_arm_control arm_control_gui.py"
+real = "ros2 launch sml_arm_bringup sml_arm_real.launch.py"
+set-zero = "ros2 service call /sml_arm_hardware/set_zero std_srvs/srv/Trigger {}"
+estop = "ros2 service call /sml_arm_hardware/estop std_srvs/srv/Trigger {}"
+clear-estop = "ros2 service call /sml_arm_hardware/clear_estop std_srvs/srv/Trigger {}"
+hw-status = "ros2 topic echo /sml_arm_hardware/status"
+display = "ros2 launch sml_arm_description display.launch.py"
+pick-place = "ros2 run sml_arm_control pick_and_place_demo.py"
+fk = "ros2 run sml_arm_control arm_kinematics.py --fk"
+ik = "ros2 run sml_arm_control arm_kinematics.py --ik"
+commander = "ros2 run sml_arm_control arm_commander.py"
+sync-calib = "python src/sml_arm_control/scripts/sync_calibration.py"
+fw-gui = "python firmware/mcu_controller/tools/sml_arm_gui/main.py"
+
+[target.win-64.tasks]
+build = "colcon build --merge-install"
+test = "colcon test --merge-install --packages-select sml_arm_hardware && colcon test-result --verbose"
+fw-build = "%USERPROFILE%\\.platformio\\penv\\Scripts\\pio.exe run -d firmware\\mcu_controller"
+fw-upload = "%USERPROFILE%\\.platformio\\penv\\Scripts\\pio.exe run -d firmware\\mcu_controller -t upload"
+
+[target.linux-64.tasks]
+build = "colcon build --symlink-install"
+test = "colcon test --packages-select sml_arm_hardware && colcon test-result --verbose"
+fw-build = "pio run -d firmware/mcu_controller"
+fw-upload = "pio run -d firmware/mcu_controller -t upload"

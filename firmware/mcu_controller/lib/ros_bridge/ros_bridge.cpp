@@ -9,17 +9,24 @@
 #include "sml_arm_protocol.h"
 #include "tool.h"
 
-#include <Arduino.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 
 #if defined(ARDUINO_ARCH_ESP32) && !defined(SML_HOST_TEST)
+#include <driver/uart.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
 static portMUX_TYPE s_cmdMux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t s_robotMutex = nullptr;
+static SemaphoreHandle_t s_txMutex = nullptr;
+static QueueHandle_t s_uartQueue = nullptr;
+static bool s_uartReady = false;
 #define CMD_LOCK() portENTER_CRITICAL(&s_cmdMux)
 #define CMD_UNLOCK() portEXIT_CRITICAL(&s_cmdMux)
 #define ROBOT_LOCK()                                                                               \
@@ -31,6 +38,7 @@ static SemaphoreHandle_t s_robotMutex = nullptr;
     if (s_robotMutex != nullptr) xSemaphoreGive(s_robotMutex);                                     \
   } while (0)
 #else
+#include <Arduino.h>
 #define CMD_LOCK() do {} while (0)
 #define CMD_UNLOCK() do {} while (0)
 #define ROBOT_LOCK() do {} while (0)
@@ -57,6 +65,7 @@ static float s_cmdVelRadS[SML_ARM_DOF] = {};
 static float s_gripperShadowM[SML_GRIPPER_JOINTS] = {0.038f, 0.038f};
 static uint8_t s_cmdEnableMask = 0x3FU;
 static uint32_t s_lastCmdMs = 0U;
+static uint32_t s_lastCmdUs = 0U;
 static bool s_hasRosCmd = false;
 static bool s_streamActive = false;
 static bool s_estopActive = false;
@@ -64,8 +73,58 @@ static bool s_watchdogTripped = false;
 static bool s_limitHit = false;
 static uint32_t s_crcErrorCount = 0U;
 
-static void RosBridge_WriteBytes(const void *data, size_t len) {
+void RosBridge_WriteBytes(const void *data, size_t len) {
+  if (data == nullptr || len == 0U) {
+    return;
+  }
+#if defined(ARDUINO_ARCH_ESP32) && !defined(SML_HOST_TEST)
+  if (!s_uartReady) {
+    return;
+  }
+  if (s_txMutex != nullptr) {
+    xSemaphoreTake(s_txMutex, portMAX_DELAY);
+  }
+  uart_write_bytes(UART_NUM_0, reinterpret_cast<const char *>(data), len);
+  if (s_txMutex != nullptr) {
+    xSemaphoreGive(s_txMutex);
+  }
+#else
   Serial.write(reinterpret_cast<const uint8_t *>(data), len);
+#endif
+}
+
+void RosBridge_Printf(const char *fmt, ...) {
+  if (fmt == nullptr) {
+    return;
+  }
+  char buf[256];
+  va_list args;
+  va_start(args, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+  if (n > 0) {
+    const size_t len = (static_cast<size_t>(n) < sizeof(buf))
+                           ? static_cast<size_t>(n)
+                           : (sizeof(buf) - 1U);
+    RosBridge_WriteBytes(buf, len);
+  }
+}
+
+void RosBridge_Println(const char *str) {
+  if (str == nullptr) {
+    RosBridge_WriteBytes("\n", 1U);
+    return;
+  }
+  const size_t len = strlen(str);
+  char buf[260];
+  if (len + 1U < sizeof(buf)) {
+    memcpy(buf, str, len);
+    buf[len] = '\n';
+    RosBridge_WriteBytes(buf, len + 1U);
+  } else {
+    RosBridge_WriteBytes(str, len);
+    RosBridge_WriteBytes("\n", 1U);
+  }
 }
 
 static uint16_t RosBridge_ComputeStatusFlags(bool allHomed, bool anyRunning) {
@@ -82,7 +141,14 @@ static uint16_t RosBridge_ComputeStatusFlags(bool allHomed, bool anyRunning) {
   if (s_limitHit) {
     flags |= SML_STATUS_LIMIT_HIT;
   }
-  if (s_watchdogTripped) {
+#if defined(ARDUINO_ARCH_ESP32) && !defined(SML_HOST_TEST)
+  const uint32_t nowMs = static_cast<uint32_t>(esp_timer_get_time() / 1000LL);
+#else
+  const uint32_t nowMs = millis();
+#endif
+  const bool watchdogTripped =
+      s_watchdogTripped || (s_streamActive && ((nowMs - s_lastCmdMs) > ROS_WATCHDOG_TIMEOUT_MS));
+  if (watchdogTripped) {
     flags |= SML_STATUS_WATCHDOG_TRIPPED;
   }
   if (s_streamActive || anyRunning) {
@@ -114,7 +180,11 @@ static void RosBridge_SendStateFrame(uint16_t seq) {
   state.gripper_pos_m[1] = s_gripperShadowM[1];
   CMD_UNLOCK();
 
+#if defined(ARDUINO_ARCH_ESP32) && !defined(SML_HOST_TEST)
+  state.timestamp_us = static_cast<uint32_t>(esp_timer_get_time());
+#else
   state.timestamp_us = micros();
+#endif
   for (uint8_t i = 0U; i < SML_ARM_DOF; ++i) {
     state.joint_pos_rad[i] = posRad[i];
     state.joint_vel_rad_s[i] = velRadS[i];
@@ -139,6 +209,11 @@ static void RosBridge_SendAckFrame(uint16_t seq, uint8_t ackedType, uint8_t erro
 }
 
 static void RosBridge_HandleCommandFrame(const SmlArmCommandFrame *cmd) {
+  float pos[SML_ARM_DOF] = {};
+  float vel[SML_ARM_DOF] = {};
+  uint8_t mask = 0U;
+  bool estop = false;
+
   CMD_LOCK();
   for (uint8_t i = 0U; i < SML_ARM_DOF; ++i) {
     if (isfinite(cmd->joint_pos_rad[i])) {
@@ -147,6 +222,8 @@ static void RosBridge_HandleCommandFrame(const SmlArmCommandFrame *cmd) {
     if (isfinite(cmd->joint_vel_rad_s[i])) {
       s_cmdVelRadS[i] = cmd->joint_vel_rad_s[i];
     }
+    pos[i] = s_cmdPosRad[i];
+    vel[i] = s_cmdVelRadS[i];
   }
   if ((cmd->enable_mask & (1U << 6)) != 0U) {
     if (isfinite(cmd->gripper_pos_m[0])) {
@@ -157,10 +234,31 @@ static void RosBridge_HandleCommandFrame(const SmlArmCommandFrame *cmd) {
     }
   }
   s_cmdEnableMask = cmd->enable_mask & 0x3FU;
+  mask = s_cmdEnableMask;
+#if defined(ARDUINO_ARCH_ESP32) && !defined(SML_HOST_TEST)
+  const int64_t nowUs = esp_timer_get_time();
+  s_lastCmdMs = static_cast<uint32_t>(nowUs / 1000LL);
+  s_lastCmdUs = static_cast<uint32_t>(nowUs);
+#else
   s_lastCmdMs = millis();
+  s_lastCmdUs = micros();
+#endif
   s_hasRosCmd = true;
   s_watchdogTripped = false;
+  estop = s_estopActive;
   CMD_UNLOCK();
+
+  if (!estop && mask != 0U && Robot_IsReady()) {
+    bool limitHit = false;
+    ROBOT_LOCK();
+    (void)Robot_StreamTargetsRad(pos, vel, mask, &limitHit);
+    ROBOT_UNLOCK();
+
+    CMD_LOCK();
+    s_streamActive = true;
+    s_limitHit = limitHit;
+    CMD_UNLOCK();
+  }
 
   RosBridge_SendStateFrame(cmd->seq);
 }
@@ -202,6 +300,7 @@ static void RosBridge_HandleControlReq(const SmlArmControlReqFrame *req) {
       s_streamActive = false;
       s_hasRosCmd = false;
       CMD_UNLOCK();
+      Robot_SetEstop(true);
 
       ROBOT_LOCK();
       RobotResult sr = Robot_StopAll(hardStop);
@@ -224,6 +323,7 @@ static void RosBridge_HandleControlReq(const SmlArmControlReqFrame *req) {
       s_watchdogTripped = false;
       s_limitHit = false;
       CMD_UNLOCK();
+      Robot_SetEstop(false);
     }
     RosBridge_SendAckFrame(req->seq, SML_MSG_ESTOP, err);
     RosBridge_SendStateFrame(req->seq);
@@ -370,83 +470,57 @@ void RosBridge_FeedByte(uint8_t byte) {
 }
 
 void RosBridge_PollSerial(void) {
+#if defined(SML_HOST_TEST) || !defined(ARDUINO_ARCH_ESP32)
+  uint8_t buf[128];
   while (Serial.available() > 0) {
-    const int c = Serial.read();
-    if (c < 0) {
+    int avail = Serial.available();
+    if (avail <= 0) {
       break;
     }
-    RosBridge_FeedByte(static_cast<uint8_t>(c));
+    const size_t toRead = (static_cast<size_t>(avail) < sizeof(buf))
+                              ? static_cast<size_t>(avail)
+                              : sizeof(buf);
+    const size_t n = Serial.readBytes(buf, toRead);
+    if (n == 0U) {
+      break;
+    }
+    for (size_t i = 0U; i < n; ++i) {
+      RosBridge_FeedByte(buf[i]);
+    }
   }
+#endif
 }
 
 void RosBridge_MotionTick(uint32_t nowMs) {
-  if (!Robot_IsReady()) {
-    return;
-  }
-
-  float pos[SML_ARM_DOF] = {};
-  float vel[SML_ARM_DOF] = {};
-  uint8_t mask = 0U;
-  bool shouldStream = false;
-  bool triggerWatchdog = false;
-
-  CMD_LOCK();
-  if (!s_estopActive && s_hasRosCmd && (mask = s_cmdEnableMask) != 0U) {
-    const uint32_t elapsed = nowMs - s_lastCmdMs;
-    if (elapsed > ROS_WATCHDOG_TIMEOUT_MS) {
-      triggerWatchdog = s_streamActive;
-      s_streamActive = false;
-      s_hasRosCmd = false;
-      s_watchdogTripped = true;
-    } else {
-      for (uint8_t i = 0U; i < SML_ARM_DOF; ++i) {
-        pos[i] = s_cmdPosRad[i];
-        vel[i] = s_cmdVelRadS[i];
-      }
-      shouldStream = true;
-    }
-  } else if (s_streamActive) {
-    triggerWatchdog = true;
-    s_streamActive = false;
-  }
-  CMD_UNLOCK();
-
-  if (triggerWatchdog) {
-    ROBOT_LOCK();
-    (void)Robot_StopAll(false);
-    (void)Robot_SetStreamMode(false);
-    ROBOT_UNLOCK();
-    return;
-  }
-
-  if (!shouldStream) {
-    return;
-  }
-
-  ROBOT_LOCK();
-  if (!s_streamActive) {
-    (void)Robot_SetStreamMode(true);
-    CMD_LOCK();
-    s_streamActive = true;
-    CMD_UNLOCK();
-  }
-  bool limitHit = false;
-  (void)Robot_StreamTargetsRad(pos, vel, mask, &limitHit);
-  ROBOT_UNLOCK();
-
-  CMD_LOCK();
-  s_limitHit = limitHit;
-  CMD_UNLOCK();
+  (void)nowMs;
 }
 
 #if defined(ARDUINO_ARCH_ESP32) && !defined(SML_HOST_TEST)
-static void RosBridge_TaskEntry(void *arg) {
+static void RosBridge_CommsTask(void *arg) {
   (void)arg;
-  TickType_t lastWake = xTaskGetTickCount();
-  const TickType_t period = pdMS_TO_TICKS(1000U / ROS_STREAM_RATE_HZ);
+  uart_event_t event;
+  uint8_t buf[256];
+
   for (;;) {
-    RosBridge_MotionTick(millis());
-    vTaskDelayUntil(&lastWake, (period > 0) ? period : 1);
+    if (xQueueReceive(s_uartQueue, &event, portMAX_DELAY) != pdTRUE) {
+      continue;
+    }
+    if (event.type == UART_DATA) {
+      size_t buffered = 0U;
+      while (uart_get_buffered_data_len(UART_NUM_0, &buffered) == ESP_OK && buffered > 0U) {
+        const size_t toRead = (buffered < sizeof(buf)) ? buffered : sizeof(buf);
+        const int n = uart_read_bytes(UART_NUM_0, buf, toRead, 0);
+        if (n <= 0) {
+          break;
+        }
+        for (int i = 0; i < n; ++i) {
+          RosBridge_FeedByte(buf[i]);
+        }
+      }
+    } else if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
+      uart_flush_input(UART_NUM_0);
+      xQueueReset(s_uartQueue);
+    }
   }
 }
 #endif
@@ -468,8 +542,39 @@ bool RosBridge_Init(void) {
   if (s_robotMutex == nullptr) {
     s_robotMutex = xSemaphoreCreateMutex();
   }
+  if (s_txMutex == nullptr) {
+    s_txMutex = xSemaphoreCreateMutex();
+  }
+
+  if (!s_uartReady) {
+    uart_config_t uartCfg = {};
+    uartCfg.baud_rate = ROS_SERIAL_BAUD_RATE;
+    uartCfg.data_bits = UART_DATA_8_BITS;
+    uartCfg.parity = UART_PARITY_DISABLE;
+    uartCfg.stop_bits = UART_STOP_BITS_1;
+    uartCfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+    uartCfg.source_clk = UART_SCLK_APB;
+
+    if (uart_is_driver_installed(UART_NUM_0)) {
+      uart_driver_delete(UART_NUM_0);
+    }
+    if (uart_driver_install(UART_NUM_0, 4096, 4096, 24, &s_uartQueue, 0) != ESP_OK) {
+      return false;
+    }
+    if (uart_param_config(UART_NUM_0, &uartCfg) != ESP_OK) {
+      return false;
+    }
+    if (uart_set_pin(UART_NUM_0, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE,
+                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
+      return false;
+    }
+    (void)uart_set_rx_full_threshold(UART_NUM_0, 64);
+    (void)uart_set_rx_timeout(UART_NUM_0, 2);
+    s_uartReady = true;
+  }
+
   BaseType_t ok = xTaskCreatePinnedToCore(
-      RosBridge_TaskEntry, "ros_motion_100hz", 4096U, nullptr, 3, nullptr, 1);
+      RosBridge_CommsTask, "CommsTask", 4096U, nullptr, configMAX_PRIORITIES - 3, nullptr, 0);
   return ok == pdPASS;
 #else
   return true;
