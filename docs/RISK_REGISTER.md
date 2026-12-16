@@ -24,7 +24,7 @@ derived from, so it can be re-verified or closed as the code changes.
 | [R-02](#r-02) | E-Stop is software-only; no ENABLE line, no hardware stop loop | Electrical / Safety | Critical |
 | [R-03](#r-03) | Homing is "zero in place"; no limit or home switches | Firmware / Safety | High |
 | [R-04](#r-04) | Gripper is a shadow value on real hardware — no actuator driver | Firmware | High |
-| [R-05](#r-05) | `sync_calibration.py` does not propagate joint angle limits | Tooling / Safety | High |
+| [R-05](#r-05) | `sync_calibration.py` does not propagate joint angle limits | Tooling / Safety | High — **resolved in this branch** |
 | [R-06](#r-06) | `SML_STATUS_DRIVER_FAULT` is declared but never set | Protocol | Medium |
 | [R-07](#r-07) | Documentation describes the pre-redesign firmware | Docs | Medium |
 | [R-08](#r-08) | CI never runs `colcon test`; unit tests are dead weight | CI | Medium |
@@ -144,13 +144,15 @@ report `0` capability) in `SmlArmStateFrame::gripper_pos_m`.
 
 ### `sync_calibration.py` does not propagate joint angle limits
 
-**Severity: High — Tooling / Safety**
+**Severity: High — Tooling / Safety.  Status: resolved in this branch** (see the resolution
+note at the end of this entry).
 
 `calibration_profile.json` carries `MIN`/`MAX` travel per joint, but
 [`sync_calibration.py`](../src/sml_arm_control/scripts/sync_calibration.py) only propagates
-`PPR`, `GEAR`, `SPEED`, and `ACCEL`
-([`sync_calibration.py:28-40`](../src/sml_arm_control/scripts/sync_calibration.py#L28-L40)).
-Angle limits are left untouched in all four downstream copies:
+`PPR`, `GEAR`, `SPEED`, and `ACCEL` (`_load_joint_specs`, lines 28-40 at `bbf93e8` — the line
+numbers have since moved).
+Angle limits are left untouched in all four downstream copies (state at `bbf93e8`, before the
+fix described at the end of this entry):
 
 | Consumer | Location | Updated by `sync-calib`? |
 | :--- | :--- | :--- |
@@ -166,10 +168,21 @@ against one range while the ESP32 enforces another. Since the firmware clamp is 
 of defence against mechanical over-travel ([R-01](#r-01), [R-03](#r-03)), a silent divergence
 here is a collision risk.
 
-**Mitigation.** Extend `sync_calibration.py` to rewrite `min_angle_N`/`max_angle_N`, the URDF
-`<limit>` bounds, `JOINT_DEFAULT_MIN_DEG`/`MAX_DEG`, and to replace the hard-coded
-`JOINT_LIMITS` list with a profile-derived one. Until then, change travel limits in all five
-places by hand and re-verify with `pixi run fk` / `pixi run ik`.
+**Resolution.** Fixed on this branch. `sync_calibration.py` now propagates travel limits into
+the `ros2_control` params, `JOINT_DEFAULT_MIN_DEG`/`MAX_DEG`, and the `JOINT_LIMITS` clamp, and
+validates them before writing (an inverted range, or one that excludes `0`, is rejected — the
+firmware's zero-in-place homing requires `0` to be reachable).
+
+The direction of propagation is the opposite of what the mitigation above proposed, and the
+difference is deliberate: **the URDF is the source, not `calibration_profile.json`.** MoveIt 2,
+Gazebo, and RViz read joint position limits straight out of the URDF and cannot be pointed at
+another file, so a profile-derived scheme would still leave the planner reading a fifth,
+unsynced copy. `MIN`/`MAX` in the profile is now advisory: it is no longer applied, and a
+disagreement with the URDF is reported on stderr so the operator knows the profile is stale.
+`AGENTS.md` invariant 2 is updated to describe the two sources.
+
+No limit value changed — the five copies happened to agree at `bbf93e8`. What changed is that
+they now stay in agreement.
 
 ---
 
