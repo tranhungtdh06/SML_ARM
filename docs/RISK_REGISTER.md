@@ -1,0 +1,377 @@
+# SML-Arm Risk Register
+
+Known risks, gaps, and inconsistencies in the SML-Arm stack as of commit `bbf93e8`
+(*Redesign ESP32-S3 dual-core RT firmware and fix streaming overshoot*, 2026-12-02).
+
+This document exists so that anyone powering up real hardware understands what the
+software does **not** protect against. Every entry cites the exact file and line it was
+derived from, so it can be re-verified or closed as the code changes.
+
+**Severity legend**
+
+| Level | Meaning |
+| :--- | :--- |
+| **Critical** | Can cause injury or destroy hardware; no software mitigation exists today. |
+| **High** | Silently wrong behaviour on real hardware, or a safety limit that can desynchronise. |
+| **Medium** | Misleads maintainers, hides regressions, or blocks a documented workflow. |
+| **Low** | Correctness or hygiene issue with limited blast radius. |
+
+**Summary**
+
+| ID | Risk | Area | Severity |
+| :--- | :--- | :--- | :--- |
+| [R-01](#r-01) | Open-loop position; lost steps are undetectable | Firmware / Safety | Critical |
+| [R-02](#r-02) | E-Stop is software-only; no ENABLE line, no hardware stop loop | Electrical / Safety | Critical |
+| [R-03](#r-03) | Homing is "zero in place"; no limit or home switches | Firmware / Safety | High |
+| [R-04](#r-04) | Gripper is a shadow value on real hardware — no actuator driver | Firmware | High |
+| [R-05](#r-05) | `sync_calibration.py` does not propagate joint angle limits | Tooling / Safety | High |
+| [R-06](#r-06) | `SML_STATUS_DRIVER_FAULT` is declared but never set | Protocol | Medium |
+| [R-07](#r-07) | Documentation describes the pre-redesign firmware | Docs | Medium |
+| [R-08](#r-08) | CI never runs `colcon test`; unit tests are dead weight | CI | Medium |
+| [R-09](#r-09) | Step-rate ceiling silently clips configured joint speed | Firmware | Medium |
+| [R-10](#r-10) | `hardware/` and `electrical/` are templates; no real design exists | Hardware | Medium |
+| [R-11](#r-11) | MoveIt 2 cannot actuate the gripper group | MoveIt | Low |
+| [R-12](#r-12) | Unsynchronised read of joint limits in `stepper.cpp` | Firmware | Low |
+| [R-13](#r-13) | Minimum `ros2_control` version is not pinned | Build | Low |
+| [R-14](#r-14) | GitHub does not recognise the license file | Repo | Low |
+
+---
+
+## R-01
+
+### Open-loop position; lost steps are undetectable
+
+**Severity: Critical — Firmware / Safety**
+
+There are no encoders on any axis. `board_pins.h` declares only `STEP`/`DIR` for J1–J6
+([`board_pins.h:10-21`](../firmware/mcu_controller/include/board_pins.h#L10-L21)) and states
+outright that encoders are not wired
+([`board_pins.h:23`](../firmware/mcu_controller/include/board_pins.h#L23)).
+
+The `joint_pos_rad` reported in every `SmlArmStateFrame` is therefore a **dead-reckoned step
+count**, not a measurement: the 100 kHz DDS ISR increments `posSteps` once per emitted pulse
+([`stepper.cpp:217`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L217)), whether or not
+the motor actually turned.
+
+**Impact.** Any stall, collision, over-torque event, or driver undervoltage causes a permanent
+position offset that nothing in the stack can see. `ros2_control`, MoveIt 2 collision checking,
+and the Control Studio 3D view all keep trusting the corrupted number, so the arm will keep
+planning collision-free paths against a model that no longer matches reality.
+
+**Mitigation.** Treat reported joint angles as commanded, not measured. Re-zero after any
+abnormal stop. Closing this properly requires absolute encoders (or at minimum homing
+switches, see [R-03](#r-03)) plus a position-deviation check in `SmlArmHardware::read()`.
+
+---
+
+## R-02
+
+### E-Stop is software-only; no ENABLE line, no hardware stop loop
+
+**Severity: Critical — Electrical / Safety**
+
+The entire stop path is: ROS 2 service → serial frame → firmware flag → ISR early-return
+([`sml_arm_hardware.cpp:838-847`](../src/sml_arm_hardware/src/sml_arm_hardware.cpp#L838-L847) →
+`SML_MSG_ESTOP` → [`stepper.cpp:992-1007`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L992-L1007)).
+No stepper `ENABLE` pin is wired
+([`board_pins.h:23`](../firmware/mcu_controller/include/board_pins.h#L23)), and the E-Stop loop
+in [`electrical/README.md`](../electrical/README.md) is still `TBD`.
+
+**Impact.** If the USB link drops, the host hangs, or the firmware crashes, there is no
+mechanism — in software or in hardware — that removes drive power. The 250 ms streaming
+watchdog ([`stepper.cpp:379-386`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L379-L386))
+only helps while the firmware is still running; it cannot cover a firmware fault. On a 6-axis
+arm with 100:1 harmonic reduction this is a genuine injury and hardware-damage risk.
+
+**Mitigation.** Required before unattended operation: a hardware E-Stop loop that physically
+interrupts driver power, independent of the MCU, plus a wired `ENABLE` line the firmware
+de-asserts on fault. The present software E-Stop should be treated as a convenience stop, not
+a safety function.
+
+---
+
+## R-03
+
+### Homing is "zero in place"; no limit or home switches
+
+**Severity: High — Firmware / Safety**
+
+`SML_MSG_HOME` does not run a homing search. It calls `Robot_SetZeroMask`
+([`robot.cpp:449`](../firmware/mcu_controller/lib/robot/robot.cpp#L449)) via
+[`ros_bridge.cpp:269-292`](../firmware/mcu_controller/lib/ros_bridge/ros_bridge.cpp#L269-L292),
+which **defines the current pose as zero**. The same is true of the
+`/sml_arm_hardware/set_zero` service and of `auto_zero:=true`
+([`sml_arm_hardware.cpp:312-333`](../src/sml_arm_hardware/src/sml_arm_hardware.cpp#L312-L333)).
+
+**Impact.** The zero reference is only as accurate as the operator's eye. A mis-zeroed axis
+shifts the whole kinematic chain: soft limits, MoveIt collision geometry, and taught waypoints
+are all expressed relative to that zero, so the arm can drive into its own structure while
+believing it is inside limits. Re-zeroing is also required after every power cycle, since step
+counts are not persisted.
+
+**Mitigation.** Follow [`docs/assembly_guide.md`](assembly_guide.md) for the `[0..0]` alignment
+procedure and verify visually before enabling controllers. Closing this requires home switches
+on each axis and a real homing routine in firmware.
+
+---
+
+## R-04
+
+### Gripper is a shadow value on real hardware — no actuator driver
+
+**Severity: High — Firmware**
+
+The firmware stores commanded gripper positions and echoes them straight back as if they were
+measurements ([`ros_bridge.cpp:65`](../firmware/mcu_controller/lib/ros_bridge/ros_bridge.cpp#L65),
+written at [`ros_bridge.cpp:228-235`](../firmware/mcu_controller/lib/ros_bridge/ros_bridge.cpp#L228-L235),
+reported at [`ros_bridge.cpp:179-180`](../firmware/mcu_controller/lib/ros_bridge/ros_bridge.cpp#L179-L180)).
+No code drives a gripper actuator; [`firmware/gripper_controller/`](../firmware/gripper_controller/)
+contains only a `.gitkeep`.
+
+**Impact.** On the real arm, `gripper_controller` reports every command as successfully
+executed while nothing moves. `pick_and_place_demo.py` therefore completes "successfully" on
+hardware without ever grasping anything — the failure is silent, not reported. The behaviour
+is correct only in Gazebo, where the prismatic finger joints are simulated.
+
+**Mitigation.** Until a driver exists, do not rely on gripper state on real hardware. Implement
+the actuator in `firmware/gripper_controller/` and report true measured width (or at least
+report `0` capability) in `SmlArmStateFrame::gripper_pos_m`.
+
+---
+
+## R-05
+
+### `sync_calibration.py` does not propagate joint angle limits
+
+**Severity: High — Tooling / Safety**
+
+`calibration_profile.json` carries `MIN`/`MAX` travel per joint, but
+[`sync_calibration.py`](../src/sml_arm_control/scripts/sync_calibration.py) only propagates
+`PPR`, `GEAR`, `SPEED`, and `ACCEL`
+([`sync_calibration.py:28-40`](../src/sml_arm_control/scripts/sync_calibration.py#L28-L40)).
+Angle limits are left untouched in all four downstream copies:
+
+| Consumer | Location | Updated by `sync-calib`? |
+| :--- | :--- | :--- |
+| `ros2_control` plugin params | [`sml_arm.ros2_control.xacro`](../src/sml_arm_description/urdf/sml_arm.ros2_control.xacro) `min_angle_N` / `max_angle_N` | No |
+| URDF joint limits | [`sml_arm_macro.xacro`](../src/sml_arm_description/urdf/sml_arm_macro.xacro) `<limit lower/upper>` | No |
+| Firmware defaults | [`robot_config.h`](../firmware/mcu_controller/include/robot_config.h) `JOINT_DEFAULT_MIN_DEG` / `MAX_DEG` | No |
+| Host IK clamp | [`arm_kinematics.py`](../src/sml_arm_control/scripts/arm_kinematics.py) `JOINT_LIMITS` | No (hard-coded) |
+
+**Impact.** These four sources happen to agree at `bbf93e8`, so the problem is latent. The
+moment anyone edits a joint's travel range in the firmware GUI and runs `pixi run sync-calib`,
+the profile and the rest of the workspace diverge with no warning: the host will plan and clamp
+against one range while the ESP32 enforces another. Since the firmware clamp is the last line
+of defence against mechanical over-travel ([R-01](#r-01), [R-03](#r-03)), a silent divergence
+here is a collision risk.
+
+**Mitigation.** Extend `sync_calibration.py` to rewrite `min_angle_N`/`max_angle_N`, the URDF
+`<limit>` bounds, `JOINT_DEFAULT_MIN_DEG`/`MAX_DEG`, and to replace the hard-coded
+`JOINT_LIMITS` list with a profile-derived one. Until then, change travel limits in all five
+places by hand and re-verify with `pixi run fk` / `pixi run ik`.
+
+---
+
+## R-06
+
+### `SML_STATUS_DRIVER_FAULT` is declared but never set
+
+**Severity: Medium — Protocol**
+
+The flag exists in both copies of the protocol header
+([`sml_arm_protocol.h:41`](../firmware/protocol/sml_arm_protocol.h#L41)) and nowhere else in the
+codebase — no firmware path raises it, because no driver `FAULT`/`ALARM` input is wired
+([`board_pins.h:23`](../firmware/mcu_controller/include/board_pins.h#L23)).
+
+**Impact.** A reader of the protocol, or of `/sml_arm_hardware/status`, may reasonably assume
+driver faults are detected and surfaced. They are not. A thermal shutdown or over-current trip
+on any driver is indistinguishable from normal operation.
+
+**Mitigation.** Either wire the driver fault inputs and populate the flag, or mark the flag as
+reserved in the header until it is implemented.
+
+---
+
+## R-07
+
+### Documentation describes the pre-redesign firmware
+
+**Severity: Medium — Docs**
+
+Commit `bbf93e8` replaced the FastAccelStepper-based motion engine with a custom dual-core DDS
+engine, but the surrounding documentation was not updated:
+
+| Claim | Where | Reality |
+| :--- | :--- | :--- |
+| "FastAccelStepper @ 1.4.0" | [`AGENTS.md`](../AGENTS.md) | Removed; [`platformio.ini:26`](../firmware/mcu_controller/platformio.ini#L26) states "no FastAccelStepper" |
+| "100 Hz Core-1 `RosBridge_MotionTick`" | [`AGENTS.md`](../AGENTS.md) | `RosBridge_MotionTick` is an empty stub ([`ros_bridge.cpp:494-496`](../firmware/mcu_controller/lib/ros_bridge/ros_bridge.cpp#L494-L496)); motion runs in `Stepper_MotionTask` at 1 kHz |
+| "phase-locked `moveTo`/velocity tracking" | [`AGENTS.md`](../AGENTS.md) | `moveTo` was FastAccelStepper API; tracking is now a braking-bounded velocity envelope ([`stepper.cpp:417-469`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L417-L469)) |
+| "ros2_control SystemInterface (TBD)", "Physical Target (Planned)" | [`docs/architecture.md`](architecture.md) | Fully implemented in [`sml_arm_hardware`](../src/sml_arm_hardware/) |
+| "matched to ESP32-S3 Core-1 100 Hz streaming loop" | [`sml_arm_hardware_controllers.yaml:3`](../src/sml_arm_control/config/sml_arm_hardware_controllers.yaml#L3) | Host still streams at 100 Hz, but the MCU motion loop is 1 kHz (`MOTION_LOOP_RATE_HZ`) |
+
+**Impact.** Anyone — human or agent — onboarding from `AGENTS.md` or `architecture.md` will
+reason about a motion engine that no longer exists, and may look for `moveTo` call sites or a
+100 Hz `RosBridge_MotionTick` that are not there.
+
+**Mitigation.** Refresh `AGENTS.md` and `docs/architecture.md` to describe the DDS engine, and
+correct the controller YAML comment.
+
+---
+
+## R-08
+
+### CI never runs `colcon test`; unit tests are dead weight
+
+**Severity: Medium — CI**
+
+[`ros2_ci.yml`](../.github/workflows/ros2_ci.yml) runs `colcon build`, `check_urdf`, and the
+headless Control Studio self-test. It does **not** run `colcon test`, so
+[`test_protocol_and_transport.cpp`](../src/sml_arm_hardware/test/test_protocol_and_transport.cpp)
+— which covers frame sizing, CRC rejection, and PTY resynchronisation after ASCII chatter — has
+never executed in CI. The `pixi run test` task exists but is manual.
+
+**Impact.** The protocol and serial framing layer is the one place where a silent regression
+would corrupt joint commands, and it is exactly the layer with tests that do not run. There is
+also no automated coverage for the host-side kinematics (`arm_kinematics.py` FK/IK, S-curve
+planner), which are substantial and purely computational.
+
+**Mitigation.** Add a `colcon test --packages-select sml_arm_hardware && colcon test-result
+--verbose` step to the workflow. Consider pytest coverage for `arm_kinematics.py`.
+
+---
+
+## R-09
+
+### Step-rate ceiling silently clips configured joint speed
+
+**Severity: Medium — Firmware**
+
+The DDS phase increment is capped at `2^31`
+([`stepper.cpp:531`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L531)), which bounds the
+pulse train at **50,000 steps/s** regardless of the configured `speedHz`. With 1600 microsteps
+and 100:1 reduction (J1/J3), that is ≈ **112 °/s**; at 50:1 (J4–J6), ≈ **225 °/s**.
+
+**Impact.** Current calibration (25–40 °/s) sits far below the ceiling, so this is not an
+active defect. But raising `SPEED` in `calibration_profile.json` past the ceiling clips the
+motion without any error, ACK failure, or status flag — the axis simply runs slower than
+commanded, and the `ros2_control` position command then runs ahead of the achievable rate,
+which the tracker absorbs as a growing following error.
+
+**Mitigation.** Document the ceiling alongside `JOINT_DEFAULT_SPEED_DPS`, and reject or warn in
+`Joint_SetMotionConfig` / `RosBridge_HandleConfigFrame` when the requested rate exceeds it.
+
+---
+
+## R-10
+
+### `hardware/` and `electrical/` are templates; no real design exists
+
+**Severity: Medium — Hardware**
+
+[`hardware/`](../hardware/) and [`electrical/`](../electrical/) contain structure but no
+content: CAD directories hold only `.gitkeep`, and every driver model, control signal, fault
+input, home sensor, and peak current in the
+[`electrical/README.md`](../electrical/README.md) wiring table is `TBD`, as are the PSU voltage
+and the host link.
+
+**Impact.** The README describes the project as a "complete open-source 6-DOF robotic arm", but
+the mechanical and electrical subsystems are not reproducible from this repository. Nobody can
+currently build the arm from it; the software stack is the deliverable.
+
+**Mitigation.** Either publish the CAD/schematics and fill the BOM tables, or state the
+scaffolded status explicitly in the top-level README so expectations match.
+
+---
+
+## R-11
+
+### MoveIt 2 cannot actuate the gripper group
+
+**Severity: Low — MoveIt**
+
+[`moveit_controllers.yaml`](../src/sml_arm_moveit_config/config/moveit_controllers.yaml) lists
+only `arm_trajectory_controller`. The `gripper` group defined in
+[`sml_arm.srdf`](../src/sml_arm_moveit_config/config/sml_arm.srdf) has no controller entry, so
+MoveIt can plan for it but cannot execute.
+
+**Impact.** Gripper motion is only reachable by publishing directly to
+`/gripper_controller/commands`, which is what the GUI and demo scripts do. Attempting gripper
+execution through `move_group` or the RViz MotionPlanning panel fails without an obvious cause.
+Note that on real hardware this is moot while [R-04](#r-04) is open.
+
+**Mitigation.** Add a `GripperCommand` or `FollowJointTrajectory` controller entry for the
+gripper group, or document that the gripper is topic-driven by design.
+
+---
+
+## R-12
+
+### Unsynchronised read of joint limits in `stepper.cpp`
+
+**Severity: Low — Firmware**
+
+`Stepper_CheckMoveToSteps` reads `s_motionAxes[idx].limits` without holding `s_motionMutex`
+([`stepper.cpp:844`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L844)), unlike every
+other accessor in the file, including `Stepper_StreamTrack`
+([`stepper.cpp:955`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L955)) which reads the
+same field under the lock.
+
+**Impact.** Low. The limits are written only from configuration paths
+(`Stepper_SetLimits`, `Joint_Configure`), so a torn read requires a concurrent reconfiguration
+during a CLI move request. On a 32-bit MCU the individual fields are naturally aligned, so the
+realistic outcome is a stale bound rather than a corrupt one.
+
+**Mitigation.** Wrap the read in `lockMotion()`/`unlockMotion()` for consistency.
+
+---
+
+## R-13
+
+### Minimum `ros2_control` version is not pinned
+
+**Severity: Low — Build**
+
+`SmlArmHardware` uses the newer handle-based `ros2_control` API:
+`on_init(const HardwareComponentInterfaceParams &)`
+([`sml_arm_hardware.hpp:45-46`](../src/sml_arm_hardware/include/sml_arm_hardware/sml_arm_hardware.hpp#L45-L46)),
+`get_state_interface_handle()`, and `set_state(handle, value, bool)`
+([`sml_arm_hardware.cpp:162-189`](../src/sml_arm_hardware/src/sml_arm_hardware.cpp#L162-L189)).
+[`package.xml`](../src/sml_arm_hardware/package.xml) declares an unversioned
+`hardware_interface` dependency.
+
+**Impact.** CI passes against the current Jazzy patch release, but a contributor on an older
+`ros-jazzy-hardware-interface` gets a compile error with no indication that the cause is a
+version floor rather than a code defect.
+
+**Mitigation.** Declare a minimum version in `package.xml`, or note the required patch release
+in the README requirements section.
+
+---
+
+## R-14
+
+### GitHub does not recognise the license file
+
+**Severity: Low — Repo**
+
+[`LICENSE`](../LICENSE) is Apache 2.0 and the README states so, but the GitHub API reports the
+repository license as `NOASSERTION`, meaning the file does not match the canonical text closely
+enough to be auto-detected.
+
+**Impact.** Downstream users and license scanners see an unlicensed repository, which
+discourages reuse and contribution of an otherwise permissively licensed project.
+
+**Mitigation.** Restore the verbatim Apache 2.0 text and keep the copyright line in
+`NOTICE` or in the appendix placeholder, rather than editing the license body.
+
+---
+
+## Review notes
+
+- Entries are keyed to commit `bbf93e8`. Line references drift as the code changes; re-verify
+  before acting on any entry.
+- [R-01](#r-01), [R-02](#r-02), and [R-03](#r-03) are interdependent: closing [R-03](#r-03)
+  (home switches) is a prerequisite for any meaningful progress on [R-01](#r-01), and
+  [R-02](#r-02) is independent of both and should be addressed first.
+- When a risk is closed, move it to a "Closed" section with the commit that closed it rather
+  than deleting the entry, so the reasoning stays discoverable.

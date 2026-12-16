@@ -34,6 +34,7 @@ sml_arm/
 | **Electrical** | Power bus, stepper driver wiring pinouts, E-Stop & BOM | [`electrical/README.md`](electrical/README.md) |
 | **Firmware** | Real-time MCU control loop & binary protocol header | [`firmware/README.md`](firmware/README.md) |
 | **Control Studio GUI** | Full UI operator manual (`arm_control_gui.py`) | [`docs/control_studio_manual.md`](docs/control_studio_manual.md) |
+| **Known Risks** | Safety gaps & inconsistencies to read before powering real hardware | [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) |
 | **Contributing** | Branch workflow, hardware/ROS 2 verification checks | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 
 ---
