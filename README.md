@@ -83,7 +83,7 @@ Run both ROS 2 Jazzy (via RoboStack) and the ESP32-S3 firmware tools in one unif
 | **URDF inspection** | `pixi run display` | Launches `display.launch.py` |
 | **Pick-and-Place demo** | `pixi run pick-place` | Pass `-- --loop --speed-scale 1.5` for looping |
 | **FK / IK / CLI commander** | `pixi run fk ...`, `pixi run ik ...`, `pixi run commander ...` | Forward args directly, e.g. `pixi run commander --pose ready` |
-| **Sync calibration** | `pixi run sync-calib` | Syncs `calibration_profile.json` to MoveIt 2, URDF & firmware |
+| **Sync calibration** | `pixi run sync-calib` | Propagates motion params from `calibration_profile.json` and travel limits from the URDF to MoveIt 2, `ros2_control`, firmware & IK |
 | **Firmware build / flash / GUI** | `pixi run fw-build`, `pixi run fw-upload`, `pixi run fw-gui` | Builds/uploads `firmware/mcu_controller` or opens `sml_arm_gui` |
 
 ---
@@ -166,7 +166,8 @@ ros2 run sml_arm_control arm_commander.py --pose ready --gripper open
 ros2 run sml_arm_control arm_commander.py --joints 0.2 -0.4 0.8 0.0 0.6 0.0 --duration 3.0
 ros2 run sml_arm_control arm_commander.py --daemon
 
-# Sync updated firmware calibration_profile.json speed/accel to MoveIt 2 & URDF
+# Propagate speed/accel from calibration_profile.json and travel limits from the URDF
+# to MoveIt 2, ros2_control, robot_config.h and the arm_kinematics.py IK clamp
 ros2 run sml_arm_control sync_calibration.py
 ```
 
