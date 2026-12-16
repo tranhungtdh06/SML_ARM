@@ -34,6 +34,7 @@ derived from, so it can be re-verified or closed as the code changes.
 | [R-12](#r-12) | Unsynchronised read of joint limits in `stepper.cpp` | Firmware | Low |
 | [R-13](#r-13) | Minimum `ros2_control` version is not pinned | Build | Low |
 | [R-14](#r-14) | GitHub does not recognise the license file | Repo | Low |
+| [R-15](#r-15) | The home pose `[0,0,0,0,0,0]` is a kinematic singularity | Kinematics | Medium |
 
 ---
 
@@ -366,6 +367,71 @@ discourages reuse and contribution of an otherwise permissively licensed project
 
 ---
 
+## R-15
+
+### The home pose `[0,0,0,0,0,0]` is a kinematic singularity
+
+**Severity: Medium — Kinematics**
+
+The arm has a spherical wrist: the J4, J5, and J6 axes intersect at a single point (verified
+numerically — the mutual perpendicular distance between all three pairs is `0.0000 mm` in every
+configuration tested). As with every spherical-wrist manipulator, this produces a **wrist
+singularity when J5 reaches zero**, because the J4 and J6 axes then become collinear and the two
+joints generate identical motion.
+
+What makes this worth recording is that `[0, 0, 0, 0, 0, 0]` — the pose this project treats as
+home — sits exactly on that singularity, and at that pose J1 also aligns with J4 and J6:
+
+```
+Jacobian rank at home = 5  (6 required)
+Singular values        = [1.886, 1.732, 0.351, ~0, ~0, ~0]
+
+Axis directions at home (world frame):
+  J1 = (0, 0, -1) through (0, 0, 0.193)
+  J4 = (0, 0, -1) through (0, 0, 0.670)     ← same line as J1
+  J6 = (0, 0, -1) through (0, 0, 1.005)     ← same line as J1
+```
+
+`J5 = 0` is the governing condition, not the home pose as such. Five randomly sampled
+configurations with `J5 = 0` and the other five joints arbitrary all produced rank 5 with
+`sigma_min` on the order of `1e-17`; the same five samples with `J5 != 0` all produced rank 6
+with healthy `sigma_min`. Recovery with J5 is fast:
+
+| J5 | `sigma_min` | `kappa` |
+| ---: | ---: | ---: |
+| 0° | 0.000000 | 1.9e12 |
+| 1° | 0.004363 | 428 |
+| 5° | 0.021937 | 85 |
+| 10° | 0.044109 | 42 |
+| 20° | 0.088572 | 21 |
+
+For comparison, every other named pose in `POSES` / the SRDF is well conditioned
+(`ready` 0.094, `inspect` 0.087, `pick` 0.144), because all of them have `J5 != 0`.
+
+**Impact.** Home is not an incidental pose here. It is what `auto_zero:=true` establishes, what
+`Robot_SetZeroMask` sets when `/sml_arm_hardware/set_zero` is called, the `home` group state in
+[`sml_arm.srdf`](../src/sml_arm_moveit_config/config/sml_arm.srdf), and the alignment target in
+[`docs/assembly_guide.md`](assembly_guide.md). Every session therefore begins at a configuration
+where the arm has lost a degree of freedom. Cartesian jogging from exactly this pose cannot
+produce motion in one end-effector direction, and the adaptive DLS damping in
+[`arm_kinematics.py`](../src/sml_arm_control/scripts/arm_kinematics.py) saturates at its maximum,
+so the first jog after homing behaves sluggishly or moves in an unexpected direction.
+`analyze_trajectory.py` reports this as `min(sigma_min): 0.00000 (at t=0.00s)` and
+`Active time near singularity: 7.0%` for a pick-and-place cycle that starts from home.
+
+**What is *not* affected.** Using `home` as an IK *seed* is fine — this was measured, not
+assumed. `compute_ik_local` seeded at `POSES['home']` converges to `0.000 mm` because the
+Jacobian is evaluated at the current iterate and the solver leaves the singular configuration on
+its first step. No change to the seed list is needed.
+
+**Mitigation.** Define a park pose with `J5` offset from zero — `J5 = 15°` already yields
+`sigma_min ~ 0.07`, close to the achievable maximum — and move there as the first motion after
+zeroing, or adopt it as the `home` group state outright. Note that this does not change where
+the arm must be physically aligned during assembly ([R-03](#r-03)); it changes only the pose the
+software parks at and plans from.
+
+---
+
 ## Review notes
 
 - Entries are keyed to commit `bbf93e8`. Line references drift as the code changes; re-verify
@@ -373,5 +439,7 @@ discourages reuse and contribution of an otherwise permissively licensed project
 - [R-01](#r-01), [R-02](#r-02), and [R-03](#r-03) are interdependent: closing [R-03](#r-03)
   (home switches) is a prerequisite for any meaningful progress on [R-01](#r-01), and
   [R-02](#r-02) is independent of both and should be addressed first.
+- [R-15](#r-15) interacts with [R-03](#r-03) but is cheaper to fix: it needs only a different
+  park pose in software, not new sensors.
 - When a risk is closed, move it to a "Closed" section with the commit that closed it rather
   than deleting the entry, so the reasoning stays discoverable.
