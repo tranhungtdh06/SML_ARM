@@ -217,14 +217,22 @@ def generate_launch_description():
             description='Absolute path to Gazebo Harmonic SDF world file.',
         ),
         DeclareLaunchArgument(
-            'use_moveit',
-            default_value='false',
-            description='Launch MoveIt 2 move_group node alongside simulation.',
-        ),
-        DeclareLaunchArgument(
             'use_gui',
             default_value='false',
             description='Launch PyQt5 Industrial Arm Control Studio GUI.',
+        ),
+        # The GUI's Generator selector starts on "MoveIt: OMPL + TOTG + Ruckig" (index 0 of
+        # cmb_generator), so starting the GUI without move_group leaves every execute falling
+        # back to unplanned Direct Cubic -- see R-16. Defaulting use_moveit to use_gui removes
+        # that contradiction at the source. It stays a separate argument, so an explicit
+        # "use_gui:=true use_moveit:=false" is still available as a deliberate choice.
+        # Declared AFTER use_gui on purpose: a DeclareLaunchArgument default is resolved when
+        # the action is visited, so use_gui must already be declared. See R-20.
+        DeclareLaunchArgument(
+            'use_moveit',
+            default_value=LaunchConfiguration('use_gui'),
+            description='Launch MoveIt 2 move_group node alongside simulation. '
+                        'Defaults to the value of use_gui.',
         ),
         robot_state_publisher,
         gz_sim,

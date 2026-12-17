@@ -39,6 +39,7 @@ derived from, so it can be re-verified or closed as the code changes.
 | [R-17](#r-17) | The two OMPL pipeline ids read as the opposite of what they do | MoveIt / Docs | Low — **resolved in this branch** |
 | [R-18](#r-18) | Gazebo physics step does not divide the controller rate; the sim RT loop runs at 83.3 Hz | Simulation / Fidelity | Low |
 | [R-19](#r-19) | RViz config is fixed at launch-build time, so `use_moveit:=true` gets an RViz with no MoveIt displays | Tooling | Low — **resolved in this branch** |
+| [R-20](#r-20) | `use_moveit` defaults to `false` while the GUI defaults to a MoveIt generator, so `use_gui:=true` runs every motion through the R-16 fallback | Bringup / Safety | Medium — **resolved in this branch** |
 
 ---
 
@@ -676,6 +677,119 @@ it subscribed only to `/robot_description`.
 
 ---
 
+## R-20
+
+### `use_moveit` defaults to `false` while the GUI defaults to a MoveIt generator, so `use_gui:=true` makes every motion hit the R-16 fallback
+
+**Severity: Medium — Bringup / Safety.  Status: resolved in this branch** (see the resolution
+note at the end of this entry).
+
+[R-16](#r-16) records what happens when the GUI wants MoveIt and `/move_action` is not there. This
+entry records **why that situation is the normal one** rather than an exception.
+
+Two defaults, each defensible alone, contradict each other:
+
+| Where | Default | Effect |
+| :--- | :--- | :--- |
+| [`sml_arm_mock.launch.py`](../src/sml_arm_bringup/launch/sml_arm_mock.launch.py) | `use_moveit:=false` | `move_group` is behind `IfCondition(use_moveit)`, so it is not started |
+| [`sml_arm_sim.launch.py`](../src/sml_arm_bringup/launch/sml_arm_sim.launch.py) | `use_moveit:=false` | same |
+| [`arm_control_gui.py`](../src/sml_arm_control/scripts/arm_control_gui.py) `cmb_generator` | index 0 | `setCurrentIndex` is never called, so the Generator starts on **`MoveIt: OMPL + TOTG + Ruckig`** |
+
+So this command — the natural way to ask for the GUI on the mock stack, and the one
+[`AGENTS.md`](../AGENTS.md) points Windows users at — starts a GUI whose Generator says MoveIt
+against a stack that has no MoveIt:
+
+```bash
+ros2 launch sml_arm_bringup sml_arm_mock.launch.py use_gui:=true
+```
+
+Every Preset, every *Solve & Execute IK*, and every waypoint in the sequencer then reaches
+`_execute_with_selected_generator`, finds `server_is_ready()` false, and takes the unplanned
+Direct Cubic path. Before the R-16 fix that happened silently; after it, the operator gets a
+modal dialog on the very first motion of an ordinary session. Neither is the right answer,
+because **the configuration itself is contradictory** — the fallback is being asked to cover a
+default, not a failure.
+
+`sml_arm_real.launch.py` (`use_moveit:=true`, `use_gui:=true`) and `sml_arm_moveit.launch.py`
+(`move_group` unconditional) are already consistent. The defect is confined to mock and sim.
+
+**The other three ways `/move_action` can be absent**, for completeness, since the dialog's
+wording does not distinguish them:
+
+1. **Not launched** — the case above. Dominant in practice.
+2. **Startup race.** `move_group` and `control_gui` are both plain entries in the launch
+   description's action list with no ordering between them; the `RegisterEventHandler` chain
+   sequences only the controller spawners. Measured on mock: `/move_action` is advertised
+   **1.73 s** after launch (one sample, ~1 s polling resolution). The GUI window paints sooner
+   than that, and it never calls `wait_for_server()` — only the non-blocking `server_is_ready()`.
+   Narrow for a human; not narrow for a script that starts executing at t=0.
+3. **Alive but not yet discovered.** `server_is_ready()` queries the local DDS graph cache, not
+   `move_group`. On the WSL2 host used for this register, node discovery degraded from 52 s to
+   309 s over one session while `move_group` was running and `/move_action` genuinely existed.
+   In this case the dialog is **actively wrong**: it reports MoveIt offline when MoveIt is fine.
+   Environment, not repository — but indistinguishable from case 1 at the GUI.
+4. **Crashed.** Real but least common. Note that `move_group` exiting with code `-11` is *not*
+   evidence of this on its own: a SIGSEGV in `rclcpp::Executor::~Executor()` during `main`
+   teardown was observed on every clean `Ctrl-C` shutdown here, after the other nodes had already
+   exited cleanly. That is a shutdown-path fault and does not affect availability while running.
+
+**Resolution.** Fixed on this branch, in `sml_arm_mock.launch.py` and `sml_arm_sim.launch.py`
+only: `use_moveit` now defaults to the value of `use_gui`.
+
+```python
+DeclareLaunchArgument(
+    'use_gui',
+    default_value='false',
+    description='Launch PyQt5 Industrial Arm Control Studio GUI.',
+),
+# ... see the comment in the launch file for the ordering requirement
+DeclareLaunchArgument(
+    'use_moveit',
+    default_value=LaunchConfiguration('use_gui'),
+    description='Launch MoveIt 2 move_group node alongside mock hardware. '
+                'Defaults to the value of use_gui.',
+),
+```
+
+Three properties worth noting:
+
+- **`use_moveit` is still an independent argument.** `use_gui:=true use_moveit:=false` continues
+  to work and is now the explicit way to ask for the GUI without a planner — an informed choice
+  rather than an accident.
+- **The declaration order is load-bearing.** A `DeclareLaunchArgument` default is resolved when
+  the action is visited, so `use_gui` must be declared first. The two declarations were swapped
+  and the reason is recorded in a comment in both files, because a future reordering would break
+  it with a confusing error.
+- **It composes with [R-19](#r-19).** Since the RViz config now follows `use_moveit`, and
+  `use_moveit` follows `use_gui`, a `use_gui:=true` run also gets `moveit.rviz` — RViz
+  MotionPlanning and the GUI are both available, against a `move_group` that is guaranteed to be
+  running.
+
+This does **not** close case 2 or case 3 above, and the R-16 dialog is still needed for them. It
+closes case 1, which is the one that fires in ordinary use.
+
+### How it was verified
+
+Argument resolution, by building a `LaunchContext`, seeding CLI overrides, and visiting each
+`DeclareLaunchArgument` in order — identical for both files:
+
+| Arguments given | `use_gui` | `use_moveit` |
+| :--- | :--- | :--- |
+| *(defaults)* | `false` | `false` — **unchanged** |
+| `use_gui:=true` | `true` | `true` — the fix |
+| `use_gui:=true use_moveit:=false` | `true` | `false` — override still wins |
+| `use_moveit:=true` | `false` | `true` — still independent |
+
+Live run, `sml_arm_mock.launch.py use_gui:=true use_rviz:=false`: `move_group` started and logged
+`MoveGroup context initialized`, `/move_action` was present in `ros2 action list`, the GUI process
+started, and the log contained **zero** occurrences of the fallback warning or the unplanned-path
+message. All processes exited on `Ctrl-C` with none left behind.
+
+The default invocation is byte-identical in behaviour to before: `use_gui` defaults to `false`, so
+`use_moveit` resolves to `false` exactly as it did.
+
+---
+
 ## Review notes
 
 - Entries are keyed to commit `bbf93e8`. Line references drift as the code changes; re-verify
@@ -688,6 +802,9 @@ it subscribed only to `/robot_description`.
 - [R-16](#r-16) and [R-17](#r-17) were both found while tracing the plan-to-execution path rather
   than by reading any single file: the GUI, the pipeline configs, and the launch files are each
   defensible in isolation.
+- [R-20](#r-20) is the root cause of [R-16](#r-16) being reachable in normal use rather than only
+  under failure. Read the two together: R-16 is the guard, R-20 removes the reason the guard kept
+  firing. R-16's dialog is still required, because R-20 closes only the "not launched" case.
 - [R-18](#r-18) and [R-19](#r-19) share a shape worth naming: in both, a value is fixed at
   configuration time while the thing it should track is decided later. Neither is a logic error,
   and in both cases the code as written protects the default case correctly.
