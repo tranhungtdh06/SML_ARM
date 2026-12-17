@@ -35,6 +35,8 @@ derived from, so it can be re-verified or closed as the code changes.
 | [R-13](#r-13) | Minimum `ros2_control` version is not pinned | Build | Low |
 | [R-14](#r-14) | GitHub does not recognise the license file | Repo | Low |
 | [R-15](#r-15) | The home pose `[0,0,0,0,0,0]` is a kinematic singularity | Kinematics | Medium |
+| [R-16](#r-16) | GUI falls back to unplanned execution when MoveIt is offline | GUI / Safety | High — **resolved in this branch** |
+| [R-17](#r-17) | The two OMPL pipeline ids read as the opposite of what they do | MoveIt / Docs | Low — **resolved in this branch** |
 
 ---
 
@@ -445,6 +447,90 @@ software parks at and plans from.
 
 ---
 
+## R-16
+
+### GUI falls back to unplanned execution when MoveIt is offline
+
+**Severity: High — GUI / Safety.  Status: resolved in this branch.**
+
+With the Generator set to any MoveIt entry, `_execute_with_selected_generator` checked whether
+`/move_action` was ready and, if it was not, sent the goal down the Direct `ros2_control` path
+instead — logging a single `WARN` line to the in-window console and otherwise proceeding exactly
+as if nothing had changed
+([`arm_control_gui.py`](../src/sml_arm_control/scripts/arm_control_gui.py), `_execute_with_selected_generator`).
+
+That path calls `send_joint_trajectory()`, which packs the goal into a one-point
+`FollowJointTrajectory` goal and sends it straight to `arm_trajectory_controller`. It therefore
+has:
+
+* no collision checking — no planning scene is consulted at all,
+* no joint-limit validation — `CheckStartStateBounds` and the OMPL state validity checker are
+  both bypassed,
+* no path at all, only a destination — the controller interpolates a spline straight to it.
+
+**Impact.** The failure is silent in the way that matters: the Generator combo still reads
+"MoveIt: ..." while the motion being executed is unplanned. An operator who starts a waypoint
+sequence or the pick-and-place demo after `move_group` has died — or before it has finished
+starting — gets a straight-line joint interpolation through whatever is in the way, with the
+firmware clamp ([R-01](#r-01), [R-02](#r-02)) as the only remaining limit. The warning scrolls
+past in a log console that the operator is not necessarily watching, and every subsequent move in
+the sequence repeats it.
+
+**Resolution.** The fallback now requires explicit operator consent. `_confirm_unplanned_fallback()`
+raises a modal warning naming exactly what is lost (collision checking, joint-limit validation,
+planning scene) and defaults to **Cancel**. Declining cancels the motion and emits
+`motion_finished(False, ...)`, which also aborts a running waypoint sequence instead of letting it
+continue blind. The decision is cached for the session, so a sequence prompts once rather than
+once per waypoint, and a headless run (`--self-test`) declines without prompting and never
+executes unplanned.
+
+Choosing the Direct generator deliberately still works without a prompt — that is an informed
+choice — but its label now reads `Direct: ros2_control (Cubic, UNPLANNED)`.
+
+---
+
+## R-17
+
+### The two OMPL pipeline ids read as the opposite of what they do
+
+**Severity: Low — MoveIt / Docs.  Status: resolved in this branch.**
+
+Three planning pipelines are registered
+([`move_group.launch.py`](../src/sml_arm_moveit_config/launch/move_group.launch.py)): `ompl`,
+`ompl_totg`, and `pilz_industrial_motion_planner`. The id `ompl_totg` reads as "OMPL plus TOTG",
+i.e. a superset of `ompl`. It is the reverse. Comparing the two configs:
+
+| Pipeline id | Response adapters |
+| :--- | :--- |
+| `ompl` (default) | TOTG → **Ruckig** → ValidateSolution → DisplayMotionPath |
+| `ompl_totg` | TOTG → ValidateSolution → DisplayMotionPath |
+
+Both run `AddTimeOptimalParameterization`. The only difference is that the plainly-named `ompl`
+also runs `AddRuckigTrajectorySmoothing`, so `ompl_totg` is the **narrower** pipeline despite the
+longer name. The GUI's second combo box listed these raw ids verbatim, so the operator chose
+between them on the strength of the names alone.
+
+**Impact.** Low — both pipelines produce valid, limit-respecting trajectories, so a wrong choice
+costs jerk smoothing, not safety. It is in the register because it misleads anyone reading the
+configs or scripting `pipeline_id`, and because the effect is not negligible: measured at scale
+0.5, a `home -> inspect` plan ran 5.30 s without Ruckig versus 5.83 s with it (+10%), while a
+`ready -> inspect` plan showed +0.2%. Ruckig can only lengthen a TOTG trajectory, since TOTG
+already saturates the velocity and acceleration limits and Ruckig adds a jerk limit on top.
+
+**Resolution.** The pipeline ids are unchanged — they appear in two launch files,
+`pick_and_place_demo.py`, and any user script, and renaming the default away from `ompl` would
+break MoveIt convention. Instead:
+
+* Both config files carry a header stating the adapter chain and warning explicitly that
+  `ompl_totg` is the narrower pipeline.
+* The GUI now separates presentation from identity: the Pipeline combo displays
+  `OMPL — TOTG + Ruckig` / `OMPL — TOTG only` / `Pilz — PTP` and carries the `pipeline_id` as Qt
+  item data (`PLANNING_PIPELINES`), so what is displayed can be accurate without changing what is
+  sent in `MoveGroup.Goal`.
+* The Generator labels name both adapters rather than one.
+
+---
+
 ## Review notes
 
 - Entries are keyed to commit `bbf93e8`. Line references drift as the code changes; re-verify
@@ -454,5 +540,8 @@ software parks at and plans from.
   [R-02](#r-02) is independent of both and should be addressed first.
 - [R-15](#r-15) interacts with [R-03](#r-03) but is cheaper to fix: it needs only a different
   park pose in software, not new sensors.
+- [R-16](#r-16) and [R-17](#r-17) were both found while tracing the plan-to-execution path rather
+  than by reading any single file: the GUI, the pipeline configs, and the launch files are each
+  defensible in isolation.
 - When a risk is closed, move it to a "Closed" section with the commit that closed it rather
   than deleting the entry, so the reasoning stays discoverable.
