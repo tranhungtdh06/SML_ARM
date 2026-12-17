@@ -37,6 +37,8 @@ derived from, so it can be re-verified or closed as the code changes.
 | [R-15](#r-15) | The home pose `[0,0,0,0,0,0]` is a kinematic singularity | Kinematics | Medium |
 | [R-16](#r-16) | GUI falls back to unplanned execution when MoveIt is offline | GUI / Safety | High — **resolved in this branch** |
 | [R-17](#r-17) | The two OMPL pipeline ids read as the opposite of what they do | MoveIt / Docs | Low — **resolved in this branch** |
+| [R-18](#r-18) | Gazebo physics step does not divide the controller rate; the sim RT loop runs at 83.3 Hz | Simulation / Fidelity | Low |
+| [R-19](#r-19) | RViz config is fixed at launch-build time, so `use_moveit:=true` gets an RViz with no MoveIt displays | Tooling | Low |
 
 ---
 
@@ -531,6 +533,132 @@ break MoveIt convention. Instead:
 
 ---
 
+## R-18
+
+### Gazebo physics step does not divide the controller rate; the sim RT loop runs at 83.3 Hz
+
+**Severity: Low — Simulation / Fidelity**
+
+[`sml_arm_controllers.yaml:3`](../src/sml_arm_control/config/sml_arm_controllers.yaml#L3) asks for
+`update_rate: 100` Hz, and the matching comment in
+[`sml_arm_hardware_controllers.yaml:3`](../src/sml_arm_control/config/sml_arm_hardware_controllers.yaml#L3)
+states the rate is deliberately "matched to ESP32-S3 Core-1 100 Hz streaming loop". Under Gazebo
+that rate is not achieved and nothing reports it.
+
+[`empty_arm_world.sdf`](../src/sml_arm_gazebo/worlds/empty_arm_world.sdf) sets
+`max_step_size = 0.004` (250 Hz). The `controller_manager` lives inside the Gazebo server process
+(loaded by the `gz_ros2_control-system` plugin declared in
+[`sml_arm.gazebo.xacro`](../src/sml_arm_description/urdf/sml_arm.gazebo.xacro)), so it can only be
+stepped on a physics-step boundary. A 100 Hz period is 10 ms = **2.5 physics steps**, which is not
+an integer, so the plugin fires every 3 steps: 250 / 3 = **83.33 Hz**.
+
+Measured `/joint_states` rate (which follows the loop):
+
+| Environment | Physics step | Configured | **Measured** |
+| :--- | :--- | :--- | :--- |
+| mock (`GenericSystem`, own process) | n/a | 100 Hz | **100.3 Hz** |
+| Gazebo | 4 ms (250 Hz) | 100 Hz | **83.3 Hz** |
+| Gazebo | 5 ms (200 Hz) | 100 Hz | **100.0 Hz** |
+| Gazebo | 2 ms (500 Hz) | 100 Hz | **100.0 Hz** |
+
+**Impact — deliberately rated Low, because the behavioural effect was measured and is nil.**
+Plan-and-execute was run through all three planning pipelines at both 83.3 Hz and 100.0 Hz:
+
+| Motion | loop 83.3 Hz | loop 100.0 Hz |
+| :--- | :--- | :--- |
+| `ompl` → `ready` | 0.9 mrad, 5.59 s | 1.0 mrad, 5.58 s |
+| `ompl_totg` → `inspect` | 0.8 mrad, 5.28 s | 0.8 mrad, 5.29 s |
+| `pilz` PTP → `ready` | 0.0 mrad, 9.12 s | 0.0 mrad, 9.11 s |
+
+Identical within noise. The reason is that sim commands **position only**
+(`command_interfaces: [position]`), so the one place where loop rate interacts with the firmware
+design — the feed-forward velocity path in
+[`sml_arm_hardware.cpp`](../src/sml_arm_hardware/src/sml_arm_hardware.cpp) that feeds the braking
+envelope — is not exercised in simulation at all. Only the real-hardware controller config adds
+`velocity` to `command_interfaces`.
+
+So the defect is that **the configuration states something untrue**, not that the simulation
+misbehaves. It becomes load-bearing only if simulation is ever extended to command velocity and
+thereby test the streaming path.
+
+A second measured artefact, recorded so nobody repeats the investigation: Gazebo does not hold
+real time at the lower step rates on the development machine — RTF 0.913–0.917 at both 250 Hz and
+200 Hz, and 1.000 at 500 Hz, with a consistent +9% per-step wall-clock overshoot at the two lower
+rates that disappears at 2 ms. This has **no consequence**: every node in the sim stack consumes
+`/clock` (`use_sim_time: True`), so a low RTF slows the whole simulated system uniformly rather
+than desynchronising any part of it. It means tests take 9% longer in wall-clock, nothing more.
+(The PyQt GUI's `QtCore.QTimer` intervals are wall-clock regardless of `use_sim_time`, but its jog
+path is position-based, so a 9% cadence skew is immaterial.)
+
+**Mitigation.** The proportionate fix is to state the truth where it is read: note in
+`empty_arm_world.sdf` and `sml_arm_controllers.yaml` that a 250 Hz step cannot produce a 100 Hz
+loop, and that `max_step_size` must divide the controller period if the rate matters. Changing the
+step is only worth doing for a concrete reason — `0.005` gives an exact 100 Hz at the same CPU cost
+(measured 38.6% vs 38.4% of one core, i.e. no saving, and a 25% coarser contact integration);
+`0.002` gives an exact 100 Hz plus RTF 1.000 and finer contacts for **+20 percentage points of one
+core** (58.2% vs 37.6%), with no change in RSS (225.6–225.8 MB in all three).
+
+---
+
+## R-19
+
+### RViz config is fixed at launch-build time, so `use_moveit:=true` gets an RViz with no MoveIt displays
+
+**Severity: Low — Tooling**
+
+The workspace ships two RViz configs, and which one a launch file uses is decided in plain Python
+when the launch description is built, before any argument is evaluated:
+
+| Launch file | `use_rviz` default | `use_moveit` default | RViz config passed |
+| :--- | :--- | :--- | :--- |
+| [`sml_arm_mock.launch.py`](../src/sml_arm_bringup/launch/sml_arm_mock.launch.py) | `true` | `false` | `sml_arm.rviz` — Grid, RobotModel, TF |
+| [`sml_arm_sim.launch.py`](../src/sml_arm_bringup/launch/sml_arm_sim.launch.py) | `true` | `false` | `sml_arm.rviz` — Grid, RobotModel, TF |
+| [`sml_arm_moveit.launch.py`](../src/sml_arm_bringup/launch/sml_arm_moveit.launch.py) | `false` | always on | `moveit.rviz` — **MotionPlanning** |
+| [`sml_arm_real.launch.py`](../src/sml_arm_bringup/launch/sml_arm_real.launch.py) | `false` | `true` | `moveit.rviz` — **MotionPlanning** |
+
+The pattern is consistent and the reason is real: a launch gets `moveit.rviz` exactly when
+`move_group` is guaranteed to be running. `moveit.rviz`'s MotionPlanning display builds its own
+`PlanningSceneMonitor` and needs **`robot_description_semantic`** (the SRDF), which in this
+workspace is published by `move_group` alone, via `publish_robot_description_semantic: True` in
+[`move_group.launch.py`](../src/sml_arm_moveit_config/launch/move_group.launch.py). Loading it
+without `move_group` was verified to fail:
+
+```
+[ERROR] [rviz]: Could not find parameter robot_description_semantic and did not receive
+                robot_description_semantic via std_msgs::msg::String subscription within 10.0 s
+[ERROR] [moveit.ros.rdf_loader]: Unable to parse SRDF
+[ERROR] [moveit.ros.planning_scene_monitor]: Robot model not loaded
+```
+
+With `move_group` running, all of those disappear. So hard-coding the minimal config protects the
+**default** invocation of mock and sim, where RViz is on and MoveIt is off.
+
+**Impact.** The combination `use_rviz:=true use_moveit:=true` is unserved, silently. Verified on a
+running mock stack with MoveIt active: `ros2 node info /rviz2` showed RViz subscribed only to
+`/robot_description`, and `/monitored_planning_scene` had 0 subscribers — no interactive planning,
+no planning scene, no trajectory preview. This matters because
+[`AGENTS.md`](../AGENTS.md) designates the mock stack as the primary Windows workflow
+("use `pixi run mock` for MoveIt 2 + ros2_control + Control Studio 3D GUI simulation").
+
+Nothing has drifted here: both `.rviz` files, all four launch files, and the `rviz_config` lines
+were added in the initial commit `e8b4c79` and have never been modified.
+
+**Mitigation.** Make the choice a substitution instead of a Python constant, so it follows the
+argument rather than preceding it:
+
+```python
+rviz_config = PythonExpression([
+    "'", os.path.join(pkg_moveit, 'config', 'moveit.rviz'), "' if '",
+    use_moveit, "' == 'true' else '",
+    os.path.join(pkg_description, 'rviz', 'sml_arm.rviz'), "'",
+])
+```
+
+`use_moveit:=false` stays as safe as it is today, and `use_moveit:=true` gets the config it needs.
+No default changes and neither `.rviz` file is touched.
+
+---
+
 ## Review notes
 
 - Entries are keyed to commit `bbf93e8`. Line references drift as the code changes; re-verify
@@ -543,5 +671,11 @@ break MoveIt convention. Instead:
 - [R-16](#r-16) and [R-17](#r-17) were both found while tracing the plan-to-execution path rather
   than by reading any single file: the GUI, the pipeline configs, and the launch files are each
   defensible in isolation.
+- [R-18](#r-18) and [R-19](#r-19) share a shape worth naming: in both, a value is fixed at
+  configuration time while the thing it should track is decided later. Neither is a logic error,
+  and in both cases the code as written protects the default case correctly.
+- [R-18](#r-18) carries a **measured negative result** on purpose. Fixing the loop rate changes no
+  observable behaviour, so the entry argues for documenting the discrepancy rather than changing
+  the physics step. Read it before spending effort there.
 - When a risk is closed, move it to a "Closed" section with the commit that closed it rather
   than deleting the entry, so the reasoning stays discoverable.
