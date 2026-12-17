@@ -39,7 +39,7 @@ derived from, so it can be re-verified or closed as the code changes.
 | [R-17](#r-17) | The two OMPL pipeline ids read as the opposite of what they do | MoveIt / Docs | Low — **resolved in this branch** |
 | [R-18](#r-18) | Gazebo physics step does not divide the controller rate; the sim RT loop runs at 83.3 Hz | Simulation / Fidelity | Low |
 | [R-19](#r-19) | RViz config is fixed at launch-build time, so `use_moveit:=true` gets an RViz with no MoveIt displays | Tooling | Low — **resolved in this branch** |
-| [R-20](#r-20) | `use_moveit` defaults to `false` while the GUI defaults to a MoveIt generator, so `use_gui:=true` runs every motion through the R-16 fallback | Bringup / Safety | Medium — **resolved in this branch** |
+| [R-20](#r-20) | `use_moveit` defaults to `false` while the GUI defaults to a MoveIt generator, and the GUI does not wait for `move_group` — so `use_gui:=true` runs motions through the R-16 fallback | Bringup / GUI / Safety | Medium — **resolved in this branch** |
 
 ---
 
@@ -717,12 +717,13 @@ default, not a failure.
 wording does not distinguish them:
 
 1. **Not launched** — the case above. Dominant in practice.
-2. **Startup race.** `move_group` and `control_gui` are both plain entries in the launch
-   description's action list with no ordering between them; the `RegisterEventHandler` chain
-   sequences only the controller spawners. Measured on mock: `/move_action` is advertised
-   **1.73 s** after launch (one sample, ~1 s polling resolution). The GUI window paints sooner
-   than that, and it never calls `wait_for_server()` — only the non-blocking `server_is_ready()`.
-   Narrow for a human; not narrow for a script that starts executing at t=0.
+2. **Startup race** — *also fixed on this branch, see the second resolution note below.*
+   `move_group` and `control_gui` are both plain entries in the launch description's action list
+   with no ordering between them; the `RegisterEventHandler` chain sequences only the controller
+   spawners. Measured on mock: `/move_action` is advertised **1.73 s** after launch. The GUI
+   window paints sooner than that, and it never called `wait_for_server()` — only the
+   non-blocking `server_is_ready()`. Narrow for a human; not narrow for a script that starts
+   executing at t=0.
 3. **Alive but not yet discovered.** `server_is_ready()` queries the local DDS graph cache, not
    `move_group`. On the WSL2 host used for this register, node discovery degraded from 52 s to
    309 s over one session while `move_group` was running and `/move_action` genuinely existed.
@@ -765,8 +766,54 @@ Three properties worth noting:
   MotionPlanning and the GUI are both available, against a `move_group` that is guaranteed to be
   running.
 
-This does **not** close case 2 or case 3 above, and the R-16 dialog is still needed for them. It
-closes case 1, which is the one that fires in ordinary use.
+This closes case 1, the one that fires in ordinary use. Case 2 is closed separately below. Case 3
+remains open by nature — it is a property of the host's DDS discovery, not of this repository —
+so the R-16 dialog is still required.
+
+**Resolution, case 2: the GUI now waits for `move_group` instead of giving up on it.**
+
+Closing case 1 does not close the race, because `use_moveit:=true` still starts `move_group` as an
+unordered sibling of the GUI. The GUI painted first and `server_is_ready()` answered `False` for
+the first ~1.7 s, which the old code read as "MoveIt is not there".
+
+The distinction the code was missing is **provisional absence versus real absence**.
+`server_is_ready()` cannot tell them apart; both are simply `False`. They are now separated by
+time, with a grace window armed when the bridge's clients are created:
+
+```python
+MOVEIT_STARTUP_GRACE_SEC: float = 15.0
+MOVEIT_WAIT_POLL_MS: int = 150
+
+def moveit_startup_pending(self) -> bool:
+    if self.moveit_ready():
+        return False
+    return time.monotonic() < self._moveit_grace_deadline
+```
+
+`_execute_with_selected_generator` now stages the UI and hands the goal to
+`_dispatch_pending_moveit_goal`, which has three outcomes:
+
+| `moveit_ready()` | `moveit_startup_pending()` | What happens |
+| :--- | :--- | :--- |
+| `True` | — | goal goes to `/move_action` immediately, as before |
+| `False` | `True` | goal is **parked** in `_pending_moveit_goal` and a 150 ms poll timer starts |
+| `False` | `False` | absence is real — the [R-16](#r-16) confirmation path, as before |
+
+Three properties of the wait:
+
+- **It does not block the Qt event loop.** The wait is a `QTimer` poll, not
+  `wait_for_server()`, so the window stays responsive and **E-Stop still works while a goal is
+  parked**. `_on_estop` and `_stop_sequence` both call `_clear_moveit_wait()`, so a parked goal
+  can never fire after a stop.
+- **The staging is done once.** The goal is parked rather than the method re-entered, because
+  `_stage_execution_target_ui()` would otherwise re-run on every 150 ms tick.
+- **It is bounded and then yields.** When the window expires the goal is dropped from the park and
+  handed to the R-16 path, so a genuinely absent `move_group` costs at most
+  `MOVEIT_STARTUP_GRACE_SEC` of waiting and never deadlocks. The window is armed in `start()`, so
+  a headless run that never starts the bridge has a deadline of `0.0` and never waits at all.
+
+The GUI's Direct generator is untouched by this: an explicit Direct choice never consults
+`moveit_ready()` and never parks.
 
 ### How it was verified
 
@@ -788,6 +835,36 @@ message. All processes exited on `Ctrl-C` with none left behind.
 The default invocation is byte-identical in behaviour to before: `use_gui` defaults to `false`, so
 `use_moveit` resolves to `false` exactly as it did.
 
+The wait was verified in three layers.
+
+**50 behavioural checks** on a headless `MainWindow` covering all three dispatch outcomes: a goal
+issued with the server up goes straight to `/move_action`; a goal issued during the window parks
+without sending a trajectory, without prompting and without reporting failure; the goal then
+dispatches to MoveIt when the server appears; window expiry hands it to the R-16 path exactly
+once, where declining sends nothing and accepting sends Direct; an E-Stop while parked clears the
+park and nothing fires afterwards; stopping a sequence does the same; and an explicit Direct
+selection bypasses the wait entirely.
+
+**The same path with a real `rclpy` node and a real `ActionClient`**, no `move_group` running: the
+real client reported the server absent, the real deadline armed, the goal parked and stayed parked
+with no fallback and no prompt, and collapsing the deadline ended the wait and consulted the
+operator exactly once.
+
+**A live race against a starting `move_group`.** A harness issues a MoveIt goal the instant the
+GUI's bridge comes up, while `sml_arm_mock.launch.py use_moveit:=true` is still starting:
+
+```
+ready_at_issue=False  pending_at_issue=True
+parked_immediately=True  timer_active=True
+EVENT MOVEIT at +1.07 s  ompl
+```
+
+The race is real — the server was not ready at the moment the goal was issued — and the goal was
+held for 1.07 s and then planned, with the Direct path never touched. The same harness run against
+upstream `main` reproduced the race **3 times out of 3** (`server_is_ready_at_issue=False`) and
+each time executed `EVENT DIRECT at +0.00 s`: an unplanned Cubic motion, which on upstream is also
+silent because the [R-16](#r-16) confirmation does not exist there.
+
 ---
 
 ## Review notes
@@ -803,8 +880,10 @@ The default invocation is byte-identical in behaviour to before: `use_gui` defau
   than by reading any single file: the GUI, the pipeline configs, and the launch files are each
   defensible in isolation.
 - [R-20](#r-20) is the root cause of [R-16](#r-16) being reachable in normal use rather than only
-  under failure. Read the two together: R-16 is the guard, R-20 removes the reason the guard kept
-  firing. R-16's dialog is still required, because R-20 closes only the "not launched" case.
+  under failure. Read the two together: R-16 is the guard, R-20 removes the reasons the guard kept
+  firing. R-16's dialog is still required, because R-20 closes the "not launched" and "still
+  starting" cases but not the discovery-lag case, which is a host property rather than a repository
+  one.
 - [R-18](#r-18) and [R-19](#r-19) share a shape worth naming: in both, a value is fixed at
   configuration time while the thing it should track is decided later. Neither is a logic error,
   and in both cases the code as written protects the default case correctly.
