@@ -22,7 +22,8 @@ def generate_launch_description():
 
     default_world = os.path.join(pkg_gazebo, 'worlds', 'empty_arm_world.sdf').replace('\\', '/')
     xacro_file = os.path.join(pkg_description, 'urdf', 'sml_arm.urdf.xacro')
-    rviz_config = os.path.join(pkg_description, 'rviz', 'sml_arm.rviz')
+    rviz_config_plain = os.path.join(pkg_description, 'rviz', 'sml_arm.rviz').replace('\\', '/')
+    rviz_config_moveit = os.path.join(pkg_moveit, 'config', 'moveit.rviz').replace('\\', '/')
     controllers_yaml = os.path.join(pkg_control, 'config', 'sml_arm_controllers.yaml').replace('\\', '/')
     bridge_config = os.path.join(pkg_gazebo, 'config', 'gz_bridge.yaml')
 
@@ -31,6 +32,16 @@ def generate_launch_description():
     world = LaunchConfiguration('world')
     fast_visual = LaunchConfiguration('fast_visual')
     use_moveit = LaunchConfiguration('use_moveit')
+
+    # RViz config is chosen as a substitution, not a Python constant, so it follows use_moveit
+    # instead of preceding it. moveit.rviz's MotionPlanning display builds its own
+    # PlanningSceneMonitor and needs robot_description_semantic, which only move_group publishes;
+    # loading it without move_group fails with "Unable to parse SRDF" / "Robot model not loaded".
+    # So the plain config stays the default and the MoveIt config is used exactly when it is safe.
+    # See R-19 in docs/RISK_REGISTER.md.
+    rviz_config = PythonExpression([
+        "'", rviz_config_moveit, "' if '", use_moveit, "' == 'true' else '", rviz_config_plain, "'",
+    ])
     use_gui = LaunchConfiguration('use_gui')
 
     robot_description_content = Command([

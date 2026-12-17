@@ -38,7 +38,7 @@ derived from, so it can be re-verified or closed as the code changes.
 | [R-16](#r-16) | GUI falls back to unplanned execution when MoveIt is offline | GUI / Safety | High — **resolved in this branch** |
 | [R-17](#r-17) | The two OMPL pipeline ids read as the opposite of what they do | MoveIt / Docs | Low — **resolved in this branch** |
 | [R-18](#r-18) | Gazebo physics step does not divide the controller rate; the sim RT loop runs at 83.3 Hz | Simulation / Fidelity | Low |
-| [R-19](#r-19) | RViz config is fixed at launch-build time, so `use_moveit:=true` gets an RViz with no MoveIt displays | Tooling | Low |
+| [R-19](#r-19) | RViz config is fixed at launch-build time, so `use_moveit:=true` gets an RViz with no MoveIt displays | Tooling | Low — **resolved in this branch** |
 
 ---
 
@@ -604,7 +604,8 @@ core** (58.2% vs 37.6%), with no change in RSS (225.6–225.8 MB in all three).
 
 ### RViz config is fixed at launch-build time, so `use_moveit:=true` gets an RViz with no MoveIt displays
 
-**Severity: Low — Tooling**
+**Severity: Low — Tooling.  Status: resolved in this branch** (see the resolution note at the
+end of this entry).
 
 The workspace ships two RViz configs, and which one a launch file uses is decided in plain Python
 when the launch description is built, before any argument is evaluated:
@@ -643,19 +644,35 @@ no planning scene, no trajectory preview. This matters because
 Nothing has drifted here: both `.rviz` files, all four launch files, and the `rviz_config` lines
 were added in the initial commit `e8b4c79` and have never been modified.
 
-**Mitigation.** Make the choice a substitution instead of a Python constant, so it follows the
-argument rather than preceding it:
+**Resolution.** Fixed on this branch, in `sml_arm_mock.launch.py` and `sml_arm_sim.launch.py`
+only. The choice is now a substitution rather than a Python constant, so it follows the argument
+instead of preceding it:
 
 ```python
 rviz_config = PythonExpression([
-    "'", os.path.join(pkg_moveit, 'config', 'moveit.rviz'), "' if '",
-    use_moveit, "' == 'true' else '",
-    os.path.join(pkg_description, 'rviz', 'sml_arm.rviz'), "'",
+    "'", rviz_config_moveit, "' if '", use_moveit, "' == 'true' else '", rviz_config_plain, "'",
 ])
 ```
 
-`use_moveit:=false` stays as safe as it is today, and `use_moveit:=true` gets the config it needs.
-No default changes and neither `.rviz` file is touched.
+Both paths are normalised with `.replace('\\', '/')` so a Windows path cannot break the embedded
+string literal — RViz accepts forward slashes on Windows.
+
+`sml_arm_moveit.launch.py`, `sml_arm_real.launch.py` and `demo.launch.py` are deliberately left
+alone: `move_group` is already guaranteed in all three, so their unconditional `moveit.rviz` is
+correct. No default changes, and neither `.rviz` file is touched.
+
+Verified by resolving the substitution for every combination, and by launching both cases:
+
+| Launch | `use_moveit` | RViz config loaded | SRDF errors |
+| :--- | :--- | :--- | :--- |
+| mock | `false` | `sml_arm.rviz` | 0 |
+| mock | `true` | `moveit.rviz` | 0 |
+| sim | `false` | `sml_arm.rviz` | — |
+| sim | `true` | `moveit.rviz` | — |
+
+With `use_moveit:=true`, `ros2 node info /rviz2` now shows the MotionPlanning display live —
+subscribed to `/display_planned_path` and to the interactive-marker feedback topic — where before
+it subscribed only to `/robot_description`.
 
 ---
 
