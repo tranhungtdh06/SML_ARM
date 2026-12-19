@@ -26,7 +26,7 @@ derived from, so it can be re-verified or closed as the code changes.
 | [R-04](#r-04) | Gripper is a shadow value on real hardware — no actuator driver | Firmware | High |
 | [R-05](#r-05) | `sync_calibration.py` does not propagate joint angle limits | Tooling / Safety | High — **resolved in this branch** |
 | [R-06](#r-06) | `SML_STATUS_DRIVER_FAULT` is declared but never set | Protocol | Medium |
-| [R-07](#r-07) | Documentation describes the pre-redesign firmware | Docs | Medium |
+| [R-07](#r-07) | Documentation describes the pre-redesign firmware | Docs | Medium — **resolved in this branch** |
 | [R-08](#r-08) | CI never runs `colcon test`; unit tests are dead weight | CI | Medium |
 | [R-09](#r-09) | Step-rate ceiling silently clips configured joint speed | Firmware | Medium |
 | [R-10](#r-10) | `hardware/` and `electrical/` are templates; no real design exists | Hardware | Medium |
@@ -215,7 +215,8 @@ reserved in the header until it is implemented.
 
 ### Documentation describes the pre-redesign firmware
 
-**Severity: Medium — Docs**
+**Severity: Medium — Docs.  Status: resolved in this branch** (see the resolution note at the
+end of this entry).
 
 Commit `bbf93e8` replaced the FastAccelStepper-based motion engine with a custom dual-core DDS
 engine, but the surrounding documentation was not updated:
@@ -226,14 +227,56 @@ engine, but the surrounding documentation was not updated:
 | "100 Hz Core-1 `RosBridge_MotionTick`" | [`AGENTS.md`](../AGENTS.md) | `RosBridge_MotionTick` is an empty stub ([`ros_bridge.cpp:494-496`](../firmware/mcu_controller/lib/ros_bridge/ros_bridge.cpp#L494-L496)); motion runs in `Stepper_MotionTask` at 1 kHz |
 | "phase-locked `moveTo`/velocity tracking" | [`AGENTS.md`](../AGENTS.md) | `moveTo` was FastAccelStepper API; tracking is now a braking-bounded velocity envelope ([`stepper.cpp:417-469`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L417-L469)) |
 | "ros2_control SystemInterface (TBD)", "Physical Target (Planned)" | [`docs/architecture.md`](architecture.md) | Fully implemented in [`sml_arm_hardware`](../src/sml_arm_hardware/) |
-| "matched to ESP32-S3 Core-1 100 Hz streaming loop" | [`sml_arm_hardware_controllers.yaml:3`](../src/sml_arm_control/config/sml_arm_hardware_controllers.yaml#L3) | Host still streams at 100 Hz, but the MCU motion loop is 1 kHz (`MOTION_LOOP_RATE_HZ`) |
+| "matched to ESP32-S3 Core-1 100 Hz streaming loop" | [`sml_arm_hardware_controllers.yaml:3`](../src/sml_arm_control/config/sml_arm_hardware_controllers.yaml#L3) | Host still streams at 100 Hz, but the MCU motion loop is 1 kHz |
+| "`100 Hz` (`10 ms`) FreeRTOS task pinned to Core 1 (`RosBridge_MotionTick`) ... via `FastAccelStepper`" | [`firmware/README.md`](../firmware/README.md) | Same two errors again; found while resolving this entry and not in the original table |
 
 **Impact.** Anyone — human or agent — onboarding from `AGENTS.md` or `architecture.md` will
 reason about a motion engine that no longer exists, and may look for `moveTo` call sites or a
 100 Hz `RosBridge_MotionTick` that are not there.
 
-**Mitigation.** Refresh `AGENTS.md` and `docs/architecture.md` to describe the DDS engine, and
-correct the controller YAML comment.
+**Resolution.** All four files refreshed on this branch.
+
+`docs/architecture.md` was substantially rewritten. The `Physical Target (Planned / Hardware-in-
+the-Loop)` subgraph with its `SystemInterface (TBD)` placeholder and dotted edges is replaced by
+the implemented path — `SmlArmHardware` → `SerialTransport` → ESP32-S3 — drawn with solid edges,
+leaving only the unbuilt electrical layer qualified. `USB / CAN Binary Frame` became USB-UART,
+since there is no CAN anywhere in the repository. Four things the old diagram omitted are now in
+it: the mock backend, `robot_state_publisher`, the `/clock` bridge, and the xacro → three-way
+plugin switch that is the stack's only real branch point. New sections cover the entry points
+(including that `sml_arm_moveit.launch.py` defaults to `use_sim:=true`), the loop-rate table with
+the 83.3 Hz discrepancy, the firmware engine, the per-joint conversion constants, and the two
+sources of truth.
+
+`AGENTS.md` gained a three-tier description of the real engine, and two new invariants: the
+three-way backend switch with the note that **simulation has no `ros2_control_node` process**,
+and the `use_moveit` → `use_gui` → RViz-config coupling from [R-19](#r-19) and [R-20](#r-20).
+
+`firmware/README.md` carried the same two errors as `AGENTS.md` and is corrected the same way.
+
+The `sml_arm_hardware_controllers.yaml` comment now says the 100 Hz rate matches the host→MCU
+command stream and explicitly is **not** the MCU's motion loop.
+
+**A correction made while resolving this.** The original R-07 table attributed the 1 kHz motion
+loop to `MOTION_LOOP_RATE_HZ`. That macro, and `ROS_STREAM_RATE_HZ` beside it, are declared in
+`robot_config.h` and **referenced nowhere else in the repository**. The real 1 kHz comes from
+`vTaskDelayUntil(&lastWake, 1)` in
+[`stepper.cpp:273-279`](../firmware/mcu_controller/lib/stepper/stepper.cpp#L273-L279) at the
+1000 Hz FreeRTOS tick. The refreshed docs say so, and name the two macros as dead, because citing
+a dead constant is the same class of error this entry exists to fix.
+
+### How it was verified
+
+38 automated checks against the code: that each stale string is gone from all four files, and
+that each new claim holds — `platformio.ini` says "no FastAccelStepper"; `CommsTask` is pinned to
+core 0 and `MotionTask` to core 1; `RosBridge_MotionTick`'s body is empty and the symbol appears
+exactly once in the whole tree; `Stepper_StreamTrack` does still exist, so only the
+`moveTo`/FastAccelStepper half of that claim was wrong; `MOTION_LOOP_RATE_HZ` resolves to exactly
+one file; the conversion formula, the absence of `<transmission>` tags, all three hardware
+plugins, the `<parameters>` tag, the absence of `ros2_control_node` in the sim launch, the
+`use_sim` and `use_moveit` defaults, `update_rate: 100`, `max_step_size: 0.004`, the single-topic
+bridge, the empty gripper controller list, and both 33 ms GUI timers. All 19 relative links in
+the three documents resolve. The Mermaid diagram is structurally balanced (6 `subgraph` / 6 `end`,
+19 declared nodes, no undeclared references). `colcon build` 6/6 after the YAML change.
 
 ---
 
