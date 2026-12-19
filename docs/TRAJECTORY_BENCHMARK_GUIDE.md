@@ -139,6 +139,7 @@ ros2 run sml_arm_control analyze_trajectory.py \
 
 ### A. Joint Speed, Accel & Jerk Limits (Motor Torque vs. Cycle Time)
 **Source of truth for velocity & accel**: `firmware/mcu_controller/tools/sml_arm_gui/calibration_profile.json`
+(travel limits live in `sml_arm_macro.xacro` instead — see invariant 2 in `AGENTS.md`)
 
 1. Edit `SPEED` (deg/s) and `ACCEL` (deg/s²) per joint in `calibration_profile.json`:
    - **To reduce cycle time** (if `PeakRPM < 350` and `Acc% <= 100%` with no tracking error): modestly raise `SPEED` (e.g., J1/J3 from `25°/s` toward `30°/s`, J4–J6 from `40°/s` toward `50°/s`).

@@ -1,3 +1,17 @@
+# MoveIt 2 planning pipeline id: "ompl_totg"
+#
+#   RRTConnect  ->  AddTimeOptimalParameterization (TOTG)        [no Ruckig smoothing]
+#
+# NAMING: the id reads like "OMPL plus TOTG", i.e. a superset of the "ompl" pipeline. It is the
+# opposite. The default "ompl" pipeline runs TOTG as well AND adds AddRuckigTrajectorySmoothing,
+# so this pipeline is the narrower of the two: it exists to plan WITHOUT jerk smoothing, which is
+# what makes the cost of smoothing measurable.
+#
+# Ruckig can only lengthen a TOTG trajectory, because TOTG already saturates the velocity and
+# acceleration limits and Ruckig then adds a jerk limit on top. How much it lengthens is
+# motion-dependent, so do not quote a single figure: measured at scale 0.5, home->inspect went
+# 5.30 s here vs 5.83 s with Ruckig (+10%), while ready->inspect was 5.20 s vs 5.21 s (+0.2%).
+
 planning_plugins:
   - ompl_interface/OMPLPlanner
 

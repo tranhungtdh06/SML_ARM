@@ -8,7 +8,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, Regi
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, FindExecutable, LaunchConfiguration
+from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -19,12 +19,23 @@ def generate_launch_description():
     pkg_moveit = get_package_share_directory('sml_arm_moveit_config')
 
     xacro_file = os.path.join(pkg_description, 'urdf', 'sml_arm.urdf.xacro')
-    rviz_config = os.path.join(pkg_description, 'rviz', 'sml_arm.rviz')
+    rviz_config_plain = os.path.join(pkg_description, 'rviz', 'sml_arm.rviz').replace('\\', '/')
+    rviz_config_moveit = os.path.join(pkg_moveit, 'config', 'moveit.rviz').replace('\\', '/')
     controllers_yaml = os.path.join(pkg_control, 'config', 'sml_arm_controllers.yaml')
 
     use_rviz = LaunchConfiguration('use_rviz')
     fast_visual = LaunchConfiguration('fast_visual')
     use_moveit = LaunchConfiguration('use_moveit')
+
+    # RViz config is chosen as a substitution, not a Python constant, so it follows use_moveit
+    # instead of preceding it. moveit.rviz's MotionPlanning display builds its own
+    # PlanningSceneMonitor and needs robot_description_semantic, which only move_group publishes;
+    # loading it without move_group fails with "Unable to parse SRDF" / "Robot model not loaded".
+    # So the plain config stays the default and the MoveIt config is used exactly when it is safe.
+    # See R-19 in docs/RISK_REGISTER.md.
+    rviz_config = PythonExpression([
+        "'", rviz_config_moveit, "' if '", use_moveit, "' == 'true' else '", rviz_config_plain, "'",
+    ])
     use_gui = LaunchConfiguration('use_gui')
 
     robot_description_content = Command([
@@ -133,14 +144,22 @@ def generate_launch_description():
             description='Use low-poly simplified visual meshes to reduce GPU load.',
         ),
         DeclareLaunchArgument(
-            'use_moveit',
-            default_value='false',
-            description='Launch MoveIt 2 move_group node alongside mock hardware.',
-        ),
-        DeclareLaunchArgument(
             'use_gui',
             default_value='false',
             description='Launch PyQt5 Industrial Arm Control Studio GUI.',
+        ),
+        # The GUI's Generator selector starts on "MoveIt: OMPL + TOTG + Ruckig" (index 0 of
+        # cmb_generator), so starting the GUI without move_group leaves every execute falling
+        # back to unplanned Direct Cubic -- see R-16. Defaulting use_moveit to use_gui removes
+        # that contradiction at the source. It stays a separate argument, so an explicit
+        # "use_gui:=true use_moveit:=false" is still available as a deliberate choice.
+        # Declared AFTER use_gui on purpose: a DeclareLaunchArgument default is resolved when
+        # the action is visited, so use_gui must already be declared. See R-20.
+        DeclareLaunchArgument(
+            'use_moveit',
+            default_value=LaunchConfiguration('use_gui'),
+            description='Launch MoveIt 2 move_group node alongside mock hardware. '
+                        'Defaults to the value of use_gui.',
         ),
         robot_state_publisher,
         ros2_control_node,

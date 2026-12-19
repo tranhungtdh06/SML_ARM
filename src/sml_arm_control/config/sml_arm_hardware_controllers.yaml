@@ -1,6 +1,8 @@
 controller_manager:
   ros__parameters:
-    update_rate: 100  # Hz (matched to ESP32-S3 Core-1 100 Hz streaming loop)
+    # Matched to the 100 Hz host->MCU command stream. This is NOT the MCU's motion loop, which
+    # runs at 1 kHz on Core 1 -- see AGENTS.md and R-07 in docs/RISK_REGISTER.md.
+    update_rate: 100  # Hz
 
     joint_state_broadcaster:
       type: joint_state_broadcaster/JointStateBroadcaster

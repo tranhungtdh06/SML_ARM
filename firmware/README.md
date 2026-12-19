@@ -53,7 +53,7 @@ The MCU sits immediately below the ROS 2 `ros2_control` hardware interface (`upd
 ## ESP32-S3 Firmware Build & Real-Time ROS 2 Mode (`mcu_controller/`)
 
 `mcu_controller` runs a **dual-mode `921600` baud UART0 interface**:
-- **Binary ROS 2 RT Stream (`100 Hz`)**: `RosBridge_PollSerial()` parses `SM` binary frames in `loop()`, while a deterministic **`100 Hz` (`10 ms`) FreeRTOS task pinned to Core 1** (`RosBridge_MotionTick`) runs smooth velocity-tracking + position settling via `FastAccelStepper` (`Stepper_StreamTrack`) with a **`250 ms` watchdog**.
+- **Binary ROS 2 RT Stream**: the host streams at `100 Hz`. On the MCU, `RosBridge_CommsTask` (pinned to **Core 0**) parses `SM` binary frames and runs the **`250 ms` watchdog**, while a deterministic **`1 kHz` `Stepper_MotionTask` pinned to Core 1** (one FreeRTOS tick per iteration) runs velocity tracking and position settling through `Stepper_StreamTrack`, feeding a **`100 kHz` DDS step ISR in IRAM**. The engine is native ESP-IDF + FreeRTOS — **FastAccelStepper is no longer used** (`platformio.ini:26`). `RosBridge_MotionTick()` survives as an empty stub that nothing calls.
 - **ASCII CLI Fallback**: Non-binary ASCII commands (`PING`, `ZERO 1`, `STATUS 1`, `GOTO`, etc.) route seamlessly to `Tool_FeedChar()` so `tools/sml_arm_gui` remains compatible on the same USB cable at `921600` baud.
 
 ```bash

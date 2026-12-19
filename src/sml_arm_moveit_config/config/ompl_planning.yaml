@@ -1,3 +1,13 @@
+# MoveIt 2 planning pipeline id: "ompl"  (the default pipeline)
+#
+#   RRTConnect  ->  AddTimeOptimalParameterization (TOTG)  ->  AddRuckigTrajectorySmoothing
+#
+# NAMING, because the two OMPL pipeline ids are easy to read backwards: BOTH this pipeline and
+# "ompl_totg" run TOTG. The only difference is that this one ALSO runs Ruckig smoothing. So
+# "ompl_totg" means "TOTG only" - it is the NARROWER of the two pipelines, not a superset of
+# this one, despite having the longer name. Keep the adapter lists below in sync with that
+# statement and with the Generator labels in arm_control_gui.py.
+
 planning_plugins:
   - ompl_interface/OMPLPlanner
 

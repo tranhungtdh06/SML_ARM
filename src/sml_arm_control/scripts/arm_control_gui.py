@@ -59,6 +59,32 @@ from arm_kinematics import (  # noqa: E402
 )
 
 
+# (display label, MoveIt 2 pipeline_id).
+#
+# The label is what the operator reads; the pipeline_id is what goes into MoveGroup.Goal. They are
+# kept apart deliberately, because the raw ids read backwards: BOTH OMPL pipelines run TOTG, and
+# the only difference is that the one called plain "ompl" also runs Ruckig smoothing. An operator
+# picking "ompl_totg" off a list of raw ids would reasonably expect the opposite of what it does.
+# See src/sml_arm_moveit_config/config/ompl_planning.yaml for the adapter chains.
+PLANNING_PIPELINES: List[Tuple[str, str]] = [
+    ('OMPL — TOTG + Ruckig', 'ompl'),
+    ('OMPL — TOTG only', 'ompl_totg'),
+    ('Pilz — PTP', 'pilz_industrial_motion_planner'),
+]
+
+# How long after the ROS bridge starts /move_action may still legitimately be coming up.
+#
+# move_group and this GUI are started as unordered siblings in the bringup launch files -- the
+# RegisterEventHandler chain there sequences only the controller spawners -- and the GUI window
+# paints before move_group has finished initialising. /move_action was measured appearing 1.73 s
+# after launch on the mock stack. Inside this window an execute request waits for the server
+# instead of reporting it offline; outside it, an absent server is treated as genuinely absent.
+# The window is deliberately generous relative to the measurement, because it costs nothing when
+# move_group is present and everything when it is merely slow. See R-20 in docs/RISK_REGISTER.md.
+MOVEIT_STARTUP_GRACE_SEC: float = 15.0
+MOVEIT_WAIT_POLL_MS: int = 150
+
+
 DARK_STYLESHEET = """
 QMainWindow, QWidget {
     background-color: #11161d;
@@ -504,6 +530,7 @@ class RosBridgeWorker(QtCore.QObject):
 
         self._active_traj_handle = None
         self._active_moveit_handle = None
+        self._moveit_grace_deadline = 0.0
         self._last_js_time = 0.0
         self._js_hz = 0.0
         self._latest_joints = list(POSES['home'])
@@ -526,6 +553,9 @@ class RosBridgeWorker(QtCore.QObject):
         self._fk_client = self._node.create_client(GetPositionFK, '/compute_fk')
         self._ik_client = self._node.create_client(GetPositionIK, '/compute_ik')
         self._hw_estop_client = self._node.create_client(Trigger, '/sml_arm_hardware/estop')
+
+        # Armed here rather than at construction: the race starts when the clients exist.
+        self._moveit_grace_deadline = time.monotonic() + MOVEIT_STARTUP_GRACE_SEC
 
         self._running = True
         self._thread = threading.Thread(target=self._spin_loop, daemon=True)
@@ -780,6 +810,22 @@ class RosBridgeWorker(QtCore.QObject):
             err_val = res.error_code.val if res else 'timeout'
             self.ik_solved.emit(False, list(seed), f'MoveIt /compute_ik failed (error_code={err_val})')
 
+    def moveit_ready(self) -> bool:
+        """True when /move_action is discovered and accepting goals."""
+        return bool(self._moveit_client is not None and self._moveit_client.server_is_ready())
+
+    def moveit_startup_pending(self) -> bool:
+        """True while /move_action is absent but may still be starting up.
+
+        server_is_ready() cannot tell "move_group was never launched" from "move_group is still
+        coming up" -- both are simply False. This separates them by time: inside the startup grace
+        window the absence is provisional and worth waiting out, outside it the absence is real.
+        See R-20 in docs/RISK_REGISTER.md.
+        """
+        if self.moveit_ready():
+            return False
+        return time.monotonic() < self._moveit_grace_deadline
+
     def moveit_plan_and_execute_joints(
         self, joints: Sequence[float], vel_scale: float, pipeline: str = 'ompl', planner_id: str = ''
     ) -> None:
@@ -927,6 +973,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._target_gripper = 0.038
         self._updating_widgets = False
         self._execute_next_ik = False
+        self._ros_enabled = enable_ros
+        # None = not asked yet this session. See _confirm_unplanned_fallback().
+        self._unplanned_fallback_allowed: Optional[bool] = None
+        self._pending_moveit_goal: Optional[Tuple[List[float], float]] = None
         self._sequence_running = False
         self._sequence_idx = 0
         self._first_js_received = False
@@ -971,6 +1021,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._cart_hold_timer = QtCore.QTimer(self)
         self._cart_hold_timer.setInterval(60)
         self._cart_hold_timer.timeout.connect(self._on_cart_hold_tick)
+
+        # Polls for /move_action during the startup grace window, so a goal issued before
+        # move_group is up waits instead of falling back. See R-20.
+        self._moveit_wait_timer = QtCore.QTimer(self)
+        self._moveit_wait_timer.setInterval(MOVEIT_WAIT_POLL_MS)
+        self._moveit_wait_timer.timeout.connect(self._poll_pending_moveit_goal)
 
         self._ui_refresh_timer = QtCore.QTimer(self)
         self._ui_refresh_timer.setInterval(33)
@@ -1022,13 +1078,18 @@ class MainWindow(QtWidgets.QMainWindow):
         top_bar.addWidget(QtWidgets.QLabel('Generator:'))
         self.cmb_generator = QtWidgets.QComboBox()
         self.cmb_generator.addItems([
-            'MoveIt: OMPL + Ruckig',
-            'MoveIt: OMPL + TOTG',
+            'MoveIt: OMPL + TOTG + Ruckig',
+            'MoveIt: OMPL + TOTG (no smoothing)',
             'MoveIt: Pilz PTP',
-            'Direct: ros2_control (Cubic)',
+            'Direct: ros2_control (Cubic, UNPLANNED)',
         ])
         self.cmb_generator.setToolTip(
-            'Trajectory generator used by Presets, Solve & Execute IK, Waypoint Sequencer, and Pick & Place Demo.'
+            'Trajectory generator used by Presets, Solve & Execute IK, Waypoint Sequencer, and '
+            'Pick & Place Demo.\n\n'
+            'Both OMPL entries run TOTG; the first also runs Ruckig jerk smoothing.\n\n'
+            'Direct is UNPLANNED: the goal goes straight to the trajectory controller, with no '
+            'collision checking, no joint-limit validation and no planning scene. Only the '
+            'firmware clamp remains.'
         )
         self.cmb_generator.currentIndexChanged.connect(self._on_generator_changed)
         top_bar.addWidget(self.cmb_generator)
@@ -1323,8 +1384,15 @@ class MainWindow(QtWidgets.QMainWindow):
         opt_row.addWidget(self.cmb_ik_solver)
         opt_row.addWidget(QtWidgets.QLabel('Pipeline:'))
         self.cmb_pipeline = QtWidgets.QComboBox()
-        self.cmb_pipeline.addItems(['ompl', 'ompl_totg', 'pilz_industrial_motion_planner'])
-        self.cmb_pipeline.currentTextChanged.connect(self._on_pipeline_changed)
+        # Descriptive text, pipeline_id carried as item data — see PLANNING_PIPELINES.
+        for _label, _pipeline_id in PLANNING_PIPELINES:
+            self.cmb_pipeline.addItem(_label, _pipeline_id)
+        self.cmb_pipeline.setToolTip(
+            'MoveIt 2 planning pipeline. Both OMPL pipelines run TOTG; only "TOTG + Ruckig" '
+            '(pipeline id "ompl") also runs Ruckig jerk smoothing. The id "ompl_totg" is the '
+            'TOTG-only pipeline, i.e. the narrower of the two despite the longer name.'
+        )
+        self.cmb_pipeline.currentIndexChanged.connect(self._on_pipeline_changed)
         opt_row.addWidget(self.cmb_pipeline)
         ik_v.addLayout(opt_row)
 
@@ -2078,14 +2146,17 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         mode, pipeline, _ = self._selected_generator_spec()
         if mode == 'moveit':
-            self._updating_widgets = True
-            self.cmb_pipeline.setCurrentText(pipeline)
-            self._updating_widgets = False
+            idx = self.cmb_pipeline.findData(pipeline)
+            if idx >= 0:
+                self._updating_widgets = True
+                self.cmb_pipeline.setCurrentIndex(idx)
+                self._updating_widgets = False
         self._log(f'Trajectory generator set to: {self.cmb_generator.currentText()}')
 
-    def _on_pipeline_changed(self, pipeline: str) -> None:
+    def _on_pipeline_changed(self, _index: int) -> None:
         if self._updating_widgets or not hasattr(self, 'cmb_generator'):
             return
+        pipeline = self.cmb_pipeline.currentData()
         mapping = {
             'ompl': 0,
             'ompl_totg': 1,
@@ -2096,24 +2167,119 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cmb_generator.setCurrentIndex(mapping[pipeline])
             self._updating_widgets = False
 
+    def _confirm_unplanned_fallback(self) -> bool:
+        """Ask the operator once per session before executing a MoveIt goal without MoveIt.
+
+        The Direct ros2_control path sends the goal straight to the trajectory controller, so
+        nothing checks it for collisions or joint-limit violations and no planning scene is
+        consulted. Falling back to it silently would remove every safety check the operator
+        believes is running while they are still looking at a Generator labelled "MoveIt", so the
+        decision has to be theirs. It is remembered for the rest of the session, otherwise a
+        waypoint sequence or the pick-and-place demo would prompt on every single move.
+        """
+        if self._unplanned_fallback_allowed is not None:
+            return self._unplanned_fallback_allowed
+
+        if not self._ros_enabled:
+            # Headless / self-test: never prompt and never execute unplanned.
+            self._unplanned_fallback_allowed = False
+            return False
+
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle('MoveIt 2 unavailable')
+        box.setText('MoveIt 2 (/move_action) is not responding.')
+        box.setInformativeText(
+            'Executing anyway falls back to the Direct ros2_control path, which sends the goal '
+            'straight to the trajectory controller:\n\n'
+            '  • no collision checking\n'
+            '  • no joint-limit validation\n'
+            '  • no planning scene\n\n'
+            'On real hardware only the firmware clamp stands between this motion and the '
+            'mechanics.\n\n'
+            'Allow unplanned execution for the rest of this session?'
+        )
+        box.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel)
+        box.setDefaultButton(QtWidgets.QMessageBox.Cancel)
+        allowed = box.exec_() == QtWidgets.QMessageBox.Yes
+
+        self._unplanned_fallback_allowed = allowed
+        self._log(
+            'Unplanned (Direct) execution ENABLED for this session by operator confirmation.'
+            if allowed else
+            'Unplanned (Direct) execution declined; MoveIt-based moves will be cancelled while '
+            '/move_action is offline.'
+        )
+        return allowed
+
     def _execute_with_selected_generator(self, joints: Sequence[float], duration_sec: float) -> None:
         """Execute a joint goal using the chosen Generator (MoveIt Ruckig/TOTG/Pilz or Direct Cubic)."""
         self._stage_execution_target_ui()
-        mode, pipeline, planner_id = self._selected_generator_spec()
-        if mode == 'moveit':
-            if self.bridge._moveit_client is not None and self.bridge._moveit_client.server_is_ready():
-                self.bridge.moveit_plan_and_execute_joints(
-                    joints,
-                    self.spin_vel.value() / 100.0,
-                    pipeline=pipeline,
-                    planner_id=planner_id,
-                )
-                return
-            self._log(
-                f'WARN: MoveIt /move_action offline for "{self.cmb_generator.currentText()}" — '
-                'falling back to Direct ros2_control (Cubic).'
+        mode, _pipeline, _planner_id = self._selected_generator_spec()
+        if mode != 'moveit':
+            self.bridge.send_joint_trajectory(joints, duration_sec)
+            return
+        # Staged, then dispatched separately: the dispatch may have to wait for move_group, and
+        # re-entering this method would re-stage the UI on every poll.
+        self._pending_moveit_goal = (list(joints), float(duration_sec))
+        self._dispatch_pending_moveit_goal()
+
+    def _dispatch_pending_moveit_goal(self) -> None:
+        """Send the staged MoveIt goal, waiting out the startup race first if one is in progress."""
+        if self._pending_moveit_goal is None:
+            return
+        joints, duration_sec = self._pending_moveit_goal
+        _mode, pipeline, planner_id = self._selected_generator_spec()
+
+        if self.bridge.moveit_ready():
+            self._clear_moveit_wait()
+            self.bridge.moveit_plan_and_execute_joints(
+                joints,
+                self.spin_vel.value() / 100.0,
+                pipeline=pipeline,
+                planner_id=planner_id,
             )
+            return
+
+        if self.bridge.moveit_startup_pending():
+            # move_group may still be coming up. Wait on a timer rather than blocking the Qt event
+            # loop, so the window stays responsive and E-Stop still works while waiting. Bounded
+            # by MOVEIT_STARTUP_GRACE_SEC, after which the absence is treated as real. See R-20.
+            if not self._moveit_wait_timer.isActive():
+                self._log(
+                    f'"{self.cmb_generator.currentText()}" requires MoveIt — waiting up to '
+                    f'{MOVEIT_STARTUP_GRACE_SEC:.0f}s for /move_action to come up...'
+                )
+                self._moveit_wait_timer.start()
+            return
+
+        self._clear_moveit_wait()
+        if not self._confirm_unplanned_fallback():
+            self._log(
+                f'CANCELLED: "{self.cmb_generator.currentText()}" requires MoveIt, and '
+                '/move_action is offline.'
+            )
+            self.bridge.motion_finished.emit(False, 'MoveIt offline; unplanned fallback declined')
+            return
+        self._log(
+            f'WARN: MoveIt /move_action offline for "{self.cmb_generator.currentText()}" — '
+            'executing UNPLANNED via Direct ros2_control (Cubic). No collision checking.'
+        )
         self.bridge.send_joint_trajectory(joints, duration_sec)
+
+    def _poll_pending_moveit_goal(self) -> None:
+        """Timer tick while waiting for /move_action during the startup grace window."""
+        if self._pending_moveit_goal is None:
+            self._moveit_wait_timer.stop()
+            return
+        if self.bridge.moveit_ready():
+            self._log('MoveIt /move_action is up — executing.')
+        self._dispatch_pending_moveit_goal()
+
+    def _clear_moveit_wait(self) -> None:
+        """Drop any goal parked waiting for move_group and stop the poll timer."""
+        self._moveit_wait_timer.stop()
+        self._pending_moveit_goal = None
 
     def _execute_target_joints(self) -> None:
         self._stage_execution_target_ui()
@@ -2121,7 +2287,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _moveit_execute_target_joints(self) -> None:
         self._stage_execution_target_ui()
-        pipeline = self.cmb_pipeline.currentText()
+        pipeline = self.cmb_pipeline.currentData()
         planner_id = 'PTP' if pipeline == 'pilz_industrial_motion_planner' else 'RRTConnect'
         self.bridge.moveit_plan_and_execute_joints(
             self._target_joints, self.spin_vel.value() / 100.0, pipeline=pipeline, planner_id=planner_id
@@ -2133,7 +2299,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._motion_in_flight = True
         xyz = [self.ik_spins[0].value(), self.ik_spins[1].value(), self.ik_spins[2].value()]
         rpy = [math.radians(self.ik_spins[i].value()) for i in (3, 4, 5)]
-        pipeline = self.cmb_pipeline.currentText()
+        pipeline = self.cmb_pipeline.currentData()
         planner_id = 'PTP' if pipeline == 'pilz_industrial_motion_planner' else 'RRTConnect'
         self.bridge.moveit_plan_and_execute_pose(
             xyz,
@@ -2167,6 +2333,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._preview_staged = False
         self._manual_target_pending = False
         self._motion_in_flight = False
+        # A goal parked waiting for move_group must not fire after an E-Stop.
+        self._clear_moveit_wait()
         self._stop_sequence()
         self.bridge.emergency_stop()
 
@@ -2292,6 +2460,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _stop_sequence(self) -> None:
         self._motion_in_flight = False
+        self._clear_moveit_wait()
         if self._sequence_running:
             self._sequence_running = False
             self.btn_run_seq.setEnabled(True)
@@ -2436,6 +2605,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log_console.appendPlainText(f'[{stamp}] {text}')
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._moveit_wait_timer.stop()
         self._rt_cooldown_timer.stop()
         self._cart_hold_delay_timer.stop()
         self._cart_hold_timer.stop()
